@@ -1,0 +1,346 @@
+# Real-input integration test (M2 gap closer). Launches the REAL app in `--viewport-lab --inputtest` mode, brings its
+# window to the foreground and injects genuine mouse/keyboard input with SendInput. The app only publishes where things
+# are on screen and its state (%TEMP%\anishape-m1-selftest.json); this script decides pass/fail from that state.
+#
+# Safety: before EVERY injected event the foreground window must belong to the app process and, for mouse events, the
+# window under the cursor must too; otherwise the run aborts without injecting. Run it while you are not typing elsewhere.
+# Needs Windows PowerShell 5.1 (UI Automation assemblies):  powershell.exe -ExecutionPolicy Bypass -File tools\test-input.ps1
+param([string]$AppDir = (Join-Path (Split-Path $PSScriptRoot -Parent) 'dist\Anishape-win-x64'), [switch]$SkipRecovery)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'test-env.ps1')
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices; using System.Text; using System.Threading;
+public static class Inp {
+  [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr c);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint f);
+  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int c);
+  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte sc, uint fl, UIntPtr ex);
+  [DllImport("user32.dll")] static extern uint SendInput(uint n, INPUT[] i, int size);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hgt, uint flags);
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+  [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint data, flags, time; public UIntPtr extra; }
+  [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort vk, scan; public uint flags, time; public UIntPtr extra; }
+  [StructLayout(LayoutKind.Explicit)] struct IU { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
+  [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public IU u; }
+  public static uint Pid = 0;
+  public static void Init(uint pid) { SetProcessDpiAwarenessContext(new IntPtr(-4)); Pid = pid; }
+  static uint PidOf(IntPtr h) { uint p; GetWindowThreadProcessId(h, out p); return p; }
+  public static bool ForegroundIsApp() { return PidOf(GetForegroundWindow()) == Pid; }
+  public static void Focus(IntPtr hwnd) {
+    if (IsIconic(hwnd)) ShowWindow(hwnd, 9);
+    SetWindowPos(hwnd, new IntPtr(-1), 20, 10, 1560, 960, 0x40);  // topmost + fixed place, so nothing else can sit over the test targets
+    keybd_event(0x12, 0, 0, UIntPtr.Zero); keybd_event(0x12, 0, 2, UIntPtr.Zero);  // an ALT tap lets SetForegroundWindow succeed
+    SetForegroundWindow(hwnd); Thread.Sleep(300);
+  }
+  static void Guard(bool mouse) {
+    if (!ForegroundIsApp()) throw new Exception("ABORT: foreground window is not the app; nothing injected");
+  }
+  static void GuardPoint(int x, int y) {
+    Guard(true);
+    IntPtr h = WindowFromPoint(new POINT { X = x, Y = y });
+    if (h == IntPtr.Zero || PidOf(GetAncestor(h, 2)) != Pid) throw new Exception("ABORT: the window under the cursor is not the app; nothing injected (point " + x + "," + y + " pid " + PidOf(GetAncestor(h, 2)) + ")");
+  }
+  static void Send(INPUT i) { if (SendInput(1, new INPUT[] { i }, Marshal.SizeOf(typeof(INPUT))) != 1) throw new Exception("SendInput failed"); }
+  [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
+  public static int ScreenW() { return GetSystemMetrics(0); }
+  public static int ScreenH() { return GetSystemMetrics(1); }
+  public static void Move(int x, int y) {  // real injected absolute mouse move (primary monitor, physical pixels)
+    GuardPoint(x, y);
+    int w = GetSystemMetrics(0), h = GetSystemMetrics(1);
+    Send(new INPUT { type = 0, u = new IU { mi = new MOUSEINPUT { dx = (int)((x * 65535L + w / 2) / (w - 1)), dy = (int)((y * 65535L + h / 2) / (h - 1)), flags = 0x8001 } } });
+    Thread.Sleep(25);
+  }
+  static void Btn(uint flag, uint data = 0) { Send(new INPUT { type = 0, u = new IU { mi = new MOUSEINPUT { flags = flag, data = data } } }); }
+  public static void Down(string b) { Guard(true); Btn(b == "left" ? 2u : b == "middle" ? 0x20u : 8u); Thread.Sleep(40); }
+  public static void Up(string b) { Guard(true); Btn(b == "left" ? 4u : b == "middle" ? 0x40u : 0x10u); Thread.Sleep(40); }
+  public static void Wheel(int ticks) { Guard(true); Btn(0x800, (uint)(ticks * 120)); Thread.Sleep(60); }
+  public static void Click(int x, int y, string b = "left") { Move(x, y); Down(b); Up(b); }
+  public static void Drag(int x0, int y0, int x1, int y1, string b = "left", int steps = 14) {
+    Move(x0, y0); Down(b);
+    for (int s = 1; s <= steps; s++) Move(x0 + (x1 - x0) * s / steps, y0 + (y1 - y0) * s / steps);
+    Up(b);
+  }
+  static void Key(ushort vk, bool down) { Guard(false); Send(new INPUT { type = 1, u = new IU { ki = new KEYBDINPUT { vk = vk, flags = down ? 0u : 2u } } }); Thread.Sleep(30); }
+  public static void Tap(ushort vk) { Key(vk, true); Key(vk, false); }
+  public static void Chord(ushort mod, ushort vk) { Key(mod, true); Key(vk, true); Key(vk, false); Key(mod, false); }
+  public static void TypeText(string s) {
+    Guard(false);
+    foreach (char c in s) {
+      Send(new INPUT { type = 1, u = new IU { ki = new KEYBDINPUT { scan = c, flags = 4 } } });
+      Send(new INPUT { type = 1, u = new IU { ki = new KEYBDINPUT { scan = c, flags = 4 | 2 } } });
+      Thread.Sleep(8);
+    }
+  }
+  public static IntPtr FindDialog() {  // a visible #32770 dialog owned by the app
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((h, l) => { var sb = new StringBuilder(64); GetClassName(h, sb, 64); if (sb.ToString() == "#32770" && IsWindowVisible(h) && PidOf(h) == Pid) { found = h; return false; } return true; }, IntPtr.Zero);
+    return found;
+  }
+  public static bool IsOurs(IntPtr h) { return PidOf(h) == Pid; }
+  public static void FocusDialog(IntPtr h) { SetForegroundWindow(h); Thread.Sleep(300); }
+}
+'@
+
+$report = Join-Path $env:TEMP 'anishape-m1-selftest.json'
+$exe = Join-Path $AppDir 'AnishapeStudio.exe'
+$results = New-Object System.Collections.ArrayList
+$shotDir = Join-Path $env:TEMP 'anishape-input-shots'; New-Item -ItemType Directory -Force $shotDir | Out-Null
+function Shot($tag) { try { $b = New-Object Drawing.Bitmap ([Inp]::ScreenW()), ([Inp]::ScreenH()); $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $b.Save((Join-Path $shotDir ("{0:D2}-{1}.png" -f $results.Count, ($tag -replace '[^A-Za-z0-9]+', '_')))); $g.Dispose(); $b.Dispose() } catch {} }
+function Check($name, $pass, $detail = '') { if (-not $pass) { Shot $name }; [void]$results.Add([pscustomobject]@{name = $name; pass = [bool]$pass; detail = "$detail"}); '{0,-5} {1}  [{2}]' -f ($(if ($pass) { 'PASS' } else { 'FAIL' })), $name, $detail }
+function State { for ($i = 0; $i -lt 20; $i++) { try { $s = Get-Content $report -Raw | ConvertFrom-Json; if ($s.inputtest -and $s.doc -and $s.probe) { return $s } } catch {}; Start-Sleep -Milliseconds 120 }; throw 'no state from app' }
+# Always returns the latest state; $script:ok says whether the predicate was met (so a failed step never cascades into bogus clicks).
+function WaitState([scriptblock]$pred, [int]$ms = 4000) { $sw = [Diagnostics.Stopwatch]::StartNew(); $script:ok = $false; $last = $null; do { Start-Sleep -Milliseconds 250; try { $last = State; if (& $pred $last) { $script:ok = $true; return $last } } catch {} } while ($sw.ElapsedMilliseconds -lt $ms); return $last }
+function Node($s, $name) { $s.doc.nodes | Where-Object { $_.name -eq $name } | Select-Object -First 1 }
+function Scr($s, $px, $py) { $k = $s.geo.dpi / 96.0; @([int][Math]::Round($s.geo.clientX + $s.rect.x * $k + $px), [int][Math]::Round($s.geo.clientY + $s.rect.y * $k + $py)) }
+function Obj($s, $name) { $n = Node $s $name; $o = $s.probe.objects | Where-Object { $_.id -eq $n.id } | Select-Object -First 1; Scr $s $o.px $o.py }
+function Uia($name, $type = $null) {
+  $root = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]$script:hwnd)
+  $c = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty, $name)
+  $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $c)
+}
+function UiaClick($name) { $e = Uia $name; if (-not $e) { return $false }; $r = $e.Current.BoundingRectangle; if ($r.Width -le 0) { return $false }; [Inp]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); $true }
+function Launch([string]$extra) {
+  Get-Process AnishapeStudio -ErrorAction SilentlyContinue | Stop-Process -Force
+  if ($extra -notmatch 'resume') { Get-ChildItem $env:ANISHAPE_RECOVERY_DIR -Filter '*.autosave.anishape' -ErrorAction SilentlyContinue | Remove-Item -Force }  # leftovers of earlier test runs
+  Remove-Item $report -ErrorAction SilentlyContinue
+  $p = Start-Process $exe -ArgumentList ('--viewport-lab --inputtest ' + $extra) -PassThru
+  $script:proc = $p
+  $s = $null
+  for ($i = 0; $i -lt 80 -and -not $s; $i++) { Start-Sleep -Milliseconds 500; try { $s = State } catch {} }
+  if (-not $s) { throw 'app did not publish a state report' }
+  $script:hwnd = [IntPtr][int64]$s.geo.hwnd
+  [Inp]::Init([uint32]$p.Id)
+  [Inp]::Focus($script:hwnd)
+  if (-not [Inp]::ForegroundIsApp()) { throw 'cannot bring the app to the foreground; aborting before injecting any input' }
+  Start-Sleep -Milliseconds 800
+  WaitState { param($s) $s.tel.frames -gt 2 -and ($extra -match 'resume' -or $s.doc.nodes.Count -ge 3) } 15000
+}
+
+try {
+  $s = Launch ''
+  if (-not $s) { throw 'viewport did not render' }
+  Check 'app window is foreground, geometry published' ([Inp]::ForegroundIsApp()) ("client=$($s.geo.clientX),$($s.geo.clientY) dpi=$($s.geo.dpi) vp=$([int]$s.rect.w)x$([int]$s.rect.h) dip")
+  $A = Node $s 'A'; $B = Node $s 'B'
+
+  # ---- pointer: pick
+  $p = Obj $s 'B'; [Inp]::Click($p[0], $p[1])
+  $s = WaitState { param($s) $s.doc.selection.Count -eq 1 }
+  Check 'real left click on object B selects B in the document' ($script:ok -and $s.doc.selection[0] -eq $B.id) "selection=$($s.doc.selection -join ',')"
+  $corner = Scr $s 14 14; [Inp]::Click($corner[0], $corner[1])
+  $s = WaitState { param($s) $s.doc.selection.Count -eq 0 }
+  Check 'real click on empty space clears the selection' ($script:ok)
+
+  # ---- camera: wheel, middle-drag, alt+left-drag, right-drag, F, Home
+  $s = State; $c = Scr $s ($s.tel.width / 2) ($s.tel.height / 2); $d0 = $s.probe.camera.distance; $dFrame = $d0; $tFrame = @($s.probe.camera.tx, $s.probe.camera.ty, $s.probe.camera.tz)
+  [Inp]::Move($c[0], $c[1]); [Inp]::Wheel(3)
+  $s = WaitState { param($s) $s.probe.camera.distance -lt $d0 - 0.2 }
+  Check 'real mouse wheel zooms (camera distance decreases)' ($script:ok) ("distance $d0 -> $($s.probe.camera.distance)")
+  $y0 = $s.probe.camera.yaw; $pi0 = $s.probe.camera.pitch
+  [Inp]::Drag($c[0], $c[1], $c[0] + 80, $c[1] + 30, 'middle')
+  $s = WaitState { param($s) [Math]::Abs($s.probe.camera.yaw - $y0) -gt 0.1 }
+  Check 'real middle-button drag orbits' ($script:ok) ("yaw $y0 -> $($s.probe.camera.yaw), pitch $pi0 -> $($s.probe.camera.pitch)")
+  $t0 = @($s.probe.camera.tx, $s.probe.camera.ty, $s.probe.camera.tz)
+  [Inp]::Drag($c[0], $c[1], $c[0] + 60, $c[1] - 40, 'right')
+  $s = WaitState { param($s) ([Math]::Abs($s.probe.camera.tx - $t0[0]) + [Math]::Abs($s.probe.camera.ty - $t0[1]) + [Math]::Abs($s.probe.camera.tz - $t0[2])) -gt 0.05 }
+  Check 'real right-button drag pans (camera target moves)' ($script:ok)
+  $y1 = $s.probe.camera.yaw; $dNear = $s.probe.camera.distance
+  [Inp]::Move($c[0], $c[1])
+  [Inp]::Tap(0x24)  # Home
+  $s = WaitState { param($s) [Math]::Abs($s.probe.camera.yaw - (-0.8)) -lt 0.01 -and [Math]::Abs($s.probe.camera.pitch - 0.5) -lt 0.01 }
+  Check 'real Home key resets the camera' ($script:ok) ("yaw=$($s.probe.camera.yaw)")
+  [Inp]::Move($c[0], $c[1]); [Inp]::Wheel(-6)
+  $s = WaitState { param($s) $s.probe.camera.distance -gt $dNear + 0.3 }
+  $dFar = $s.probe.camera.distance; $tPre = @($s.probe.camera.tx, $s.probe.camera.ty, $s.probe.camera.tz)
+  [Inp]::Tap(0x46)  # F
+  $s = WaitState { param($s) $s.probe.camera.distance -lt $dFar - 0.05 }
+  $tNow = @($s.probe.camera.tx, $s.probe.camera.ty, $s.probe.camera.tz)
+  $errT = [Math]::Sqrt([Math]::Pow($tNow[0] - $tFrame[0], 2) + [Math]::Pow($tNow[1] - $tFrame[1], 2) + [Math]::Pow($tNow[2] - $tFrame[2], 2))
+  $preT = [Math]::Sqrt([Math]::Pow($tPre[0] - $tFrame[0], 2) + [Math]::Pow($tPre[1] - $tFrame[1], 2) + [Math]::Pow($tPre[2] - $tFrame[2], 2))
+  Check 'real F key frames all objects (zoomed-out, off-centre camera returns to the scene centre)' ($script:ok -and $errT -lt 0.05 -and $preT -gt 0.1) ("distance $dFar -> $($s.probe.camera.distance); target error before $([Math]::Round($preT,2)) after $([Math]::Round($errT,3))")
+
+  # ---- keyboard shortcuts + gizmo drags
+  $p = Obj $s 'A'; [Inp]::Click($p[0], $p[1])
+  $s = WaitState { param($s) $s.doc.selection.Count -eq 1 -and $s.doc.selection[0] -eq $A.id }
+  Check 'click selects A (for gizmo tests)' ($script:ok)
+  [Inp]::Tap(0x57)  # W
+  $s = WaitState { param($s) $s.probe.gizmoMode -eq 1 }
+  Check 'key W switches to the translate gizmo' ($script:ok) ("mode=$($s.probe.gizmoMode)")
+  [Inp]::Tap(0x58)  # X
+  $s = WaitState { param($s) $s.probe.gizmoLocal -eq $true }
+  Check 'key X toggles local space' ($script:ok)
+  [Inp]::Tap(0x58)
+  $s = WaitState { param($s) $s.probe.gizmoLocal -eq $false }
+  Check 'key X toggles back to world space' ($script:ok)
+
+  $s = State; $A0 = Node $s 'A'; $u0 = $s.doc.undoDepth
+  $o = $s.probe.objects | Where-Object { $_.id -eq $A.id } | Select-Object -First 1
+  $h = $s.probe.handles[0]; $dx = $h.px - $o.px; $dy = $h.py - $o.py; $len = [Math]::Sqrt($dx * $dx + $dy * $dy); $ux = $dx / $len; $uy = $dy / $len
+  $h0 = Scr $s $h.px $h.py; $h1 = Scr $s ($h.px + $ux * 70) ($h.py + $uy * 70)
+  [Inp]::Drag($h0[0], $h0[1], $h1[0], $h1[1], 'left', 16)
+  $s = WaitState { param($s) $s.doc.undoDepth -gt $u0 }
+  $A1 = Node $s 'A'
+  $dragOk = $script:ok
+  Check 'real drag of the translate X handle moves A along +X' ($script:ok -and $A1.translation[0] -gt $A0.translation[0] + 0.15 -and [Math]::Abs($A1.translation[1]) -lt 0.05 -and [Math]::Abs($A1.translation[2] - 0.5) -lt 0.05) ("t=$($A1.translation -join ',')")
+  Check 'the whole real drag is ONE undo step' ($script:ok -and $s.doc.undoDepth -eq $u0 + 1) ("undoDepth $u0 -> $($s.doc.undoDepth)")
+  [Inp]::Chord(0x11, 0x5A)  # Ctrl+Z
+  $s = WaitState { param($s) $s.doc.undoDepth -eq $u0 }
+  Check 'real Ctrl+Z undoes the drag exactly' ($dragOk -and $script:ok -and (Node $s 'A').translation[0] -eq $A0.translation[0]) ("x=$((Node $s 'A').translation[0])")
+  [Inp]::Chord(0x11, 0x59)  # Ctrl+Y
+  $s = WaitState { param($s) $s.doc.undoDepth -eq $u0 + 1 }
+  Check 'real Ctrl+Y redoes it' ($dragOk -and $script:ok -and (Node $s 'A').translation[0] -eq $A1.translation[0])
+
+  # Esc cancels a drag in progress (no commit)
+  $s = State; $u1 = $s.doc.undoDepth; $tx = (Node $s 'A').translation[0]
+  $h = $s.probe.handles[0]; $o = $s.probe.objects | Where-Object { $_.id -eq $A.id } | Select-Object -First 1
+  $dx = $h.px - $o.px; $dy = $h.py - $o.py; $len = [Math]::Sqrt($dx * $dx + $dy * $dy)
+  $h0 = Scr $s $h.px $h.py; $h1 = Scr $s ($h.px + $dx / $len * 60) ($h.py + $dy / $len * 60)
+  [Inp]::Move($h0[0], $h0[1]); [Inp]::Down('left'); [Inp]::Move([int](($h0[0] + $h1[0]) / 2), [int](($h0[1] + $h1[1]) / 2)); [Inp]::Move($h1[0], $h1[1])
+  $s = WaitState { param($s) $s.probe.gizmoActive -eq $true } 2000
+  Check 'a real press on the handle starts a gizmo drag' ($script:ok)
+  [Inp]::Tap(0x1B); Start-Sleep -Milliseconds 200; [Inp]::Up('left'); Start-Sleep -Milliseconds 500
+  $s = State
+  Check 'real Esc during a drag cancels it (no document change)' ($script:ok -and -not $s.probe.gizmoActive -and $s.doc.undoDepth -eq $u1 -and (Node $s 'A').translation[0] -eq $tx) ("undoDepth=$($s.doc.undoDepth)")
+
+  # rotate and scale
+  [Inp]::Tap(0x45)  # E
+  $s = WaitState { param($s) $s.probe.gizmoMode -eq 2 }
+  Check 'key E switches to the rotate gizmo' ($script:ok)
+  $u2 = $s.doc.undoDepth; $r = $s.probe.rings[2]
+  $r0 = Scr $s $r.px $r.py; $r1 = Scr $s $r.px2 $r.py2
+  [Inp]::Drag($r0[0], $r0[1], $r1[0], $r1[1], 'left', 20)
+  $s = WaitState { param($s) $s.doc.undoDepth -gt $u2 }
+  $q = (Node $s 'A').rotation
+  Check 'real drag on the Z rotation ring rotates A about Z (about 0.6 rad)' ($script:ok -and [Math]::Abs([Math]::Abs($q[2]) - [Math]::Sin(0.3)) -lt 0.12 -and [Math]::Abs($q[0]) -lt 0.05) ("q=$($q -join ',')")
+  [Inp]::Tap(0x52)  # R
+  $s = WaitState { param($s) $s.probe.gizmoMode -eq 3 }
+  Check 'key R switches to the scale gizmo' ($script:ok)
+  $u3 = $s.doc.undoDepth; $sc0 = (Node $s 'A').scale
+  $h = $s.probe.handles[0]; $o = $s.probe.objects | Where-Object { $_.id -eq $A.id } | Select-Object -First 1
+  $dx = $h.px - $o.px; $dy = $h.py - $o.py; $len = [Math]::Sqrt($dx * $dx + $dy * $dy)
+  $h0 = Scr $s $h.px $h.py; $h1 = Scr $s ($h.px + $dx / $len * 50) ($h.py + $dy / $len * 50)
+  [Inp]::Drag($h0[0], $h0[1], $h1[0], $h1[1], 'left', 16)
+  $s = WaitState { param($s) $s.doc.undoDepth -gt $u3 }
+  Check 'real drag of the scale handle enlarges A' ($script:ok -and (Node $s 'A').scale[0] -gt $sc0[0] + 0.1) ("scale=$((Node $s 'A').scale -join ',')")
+  [Inp]::Tap(0x51)  # Q
+  $s = WaitState { param($s) $s.probe.gizmoMode -eq 0 }
+  Check 'key Q returns to select mode' ($script:ok)
+
+  # ---- Delete key
+  $p = Obj $s 'C'; [Inp]::Click($p[0], $p[1])
+  $s = WaitState { param($s) $s.doc.selection.Count -eq 1 -and $s.doc.selection[0] -eq (Node $s 'C').id }
+  $n0 = $s.doc.nodes.Count
+  [Inp]::Tap(0x2E)  # Delete
+  $s = WaitState { param($s) $s.doc.nodes.Count -eq $n0 - 1 }
+  Check 'real Delete key removes the selected leaf node' ($script:ok -and -not (Node $s 'C')) ("nodes $n0 -> $($s.doc.nodes.Count)")
+  [Inp]::Chord(0x11, 0x5A)
+  $s = WaitState { param($s) $s.doc.nodes.Count -eq $n0 }
+  Check 'Ctrl+Z brings the deleted node back' ($script:ok)
+
+  # ---- toolbar buttons and inspector fields (real clicks via UI Automation coordinates)
+  $n0 = $s.doc.nodes.Count
+  $okb = UiaClick 'Box'
+  $s = WaitState { param($s) $s.doc.nodes.Count -eq $n0 + 1 }
+  Check 'real click on the Box button adds a box node' ($okb -and $script:ok) ("nodes $n0 -> $($s.doc.nodes.Count)")
+  $u4 = $s.doc.undoDepth
+  $okb = UiaClick 'Undo'
+  $s = WaitState { param($s) $s.doc.nodes.Count -eq $n0 }
+  Check 'real click on Undo reverts it' ($okb -and $script:ok)
+  $okb = UiaClick 'Redo'
+  $s = WaitState { param($s) $s.doc.nodes.Count -eq $n0 + 1 }
+  Check 'real click on Redo re-applies it' ($okb -and $script:ok)
+  $okb = UiaClick 'E Rotate'
+  $s = WaitState { param($s) $s.probe.gizmoMode -eq 2 }
+  Check 'real click on the "E Rotate" button changes the gizmo mode' ($okb -and $script:ok)
+  [void](UiaClick 'Q Select')
+  $okb = UiaClick 'Outliner B'
+  $s = WaitState { param($s) $s.doc.selection.Count -eq 1 -and $s.doc.selection[0] -eq $B.id }
+  Check 'real click on an outliner row selects the node' ($okb -and $script:ok)
+  $fld = Uia 'Position X'
+  if ($fld) {
+    $r = $fld.Current.BoundingRectangle; [Inp]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
+    [Inp]::Chord(0x11, 0x41); [Inp]::TypeText('1.25'); [Inp]::Tap(0x0D)
+    $s = WaitState { param($s) [Math]::Abs((Node $s 'B').translation[0] - 1.25) -lt 1e-6 }
+    Check 'typing into the Position X field commits the value' ($script:ok) ("x=$((Node (State) 'B').translation[0])")
+  } else { Check 'Position X field is reachable via UI Automation' $false 'element not found' }
+
+  # ---- native Save / Open dialogs
+  $file = Join-Path $env:TEMP ('anishape-input-test-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.anishape')
+  $s = State
+  [Inp]::Tap(0x1B)
+  $p = Obj $s 'A'; [Inp]::Click($p[0], $p[1])   # give the viewport focus
+  [Inp]::Chord(0x11, 0x53)  # Ctrl+S (unsaved project => Save dialog)
+  $dlg = [IntPtr]::Zero
+  for ($i = 0; $i -lt 40 -and $dlg -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 250; $dlg = [Inp]::FindDialog() }
+  Check 'real Ctrl+S opens the native Save dialog' ($dlg -ne [IntPtr]::Zero)
+  if ($dlg -ne [IntPtr]::Zero) {
+    [Inp]::FocusDialog($dlg)
+    # first Esc: cancelling must leave the project untouched
+    [Inp]::Tap(0x1B); Start-Sleep -Milliseconds 700
+    $s = State
+    Check 'cancelling the Save dialog changes nothing' ($s.doc.path -eq '' -and $s.doc.dirty) ("path='$($s.doc.path)'")
+    [Inp]::Chord(0x11, 0x53)
+    $dlg = [IntPtr]::Zero
+    for ($i = 0; $i -lt 40 -and $dlg -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 250; $dlg = [Inp]::FindDialog() }
+    [Inp]::FocusDialog($dlg)
+    [Inp]::TypeText($file); [Inp]::Tap(0x0D)
+    $s = WaitState { param($s) $s.doc.path -ne '' -and -not $s.doc.dirty } 8000
+    Check 'saving through the dialog writes the file and clears the dirty flag' ($script:ok -and (Test-Path $file)) ("path=$($s.doc.path)")
+  }
+  $savedNodes = ($s.doc.nodes | ConvertTo-Json -Compress -Depth 6)
+  $okb = UiaClick 'Box'
+  $s = WaitState { param($s) $s.doc.dirty }
+  $okb = UiaClick 'New'
+  $disc = WaitState { param($s) $null -ne (Uia 'Discard') } 3000
+  Check 'New with unsaved changes asks before discarding' ($script:ok)
+  [void](UiaClick 'Discard')
+  $s = WaitState { param($s) $s.doc.nodes.Count -eq 0 }
+  Check 'confirming Discard creates an empty project' ($script:ok)
+  [void](UiaClick ('Open' + [char]0x2026))
+  $dlg = [IntPtr]::Zero
+  for ($i = 0; $i -lt 40 -and $dlg -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 250; $dlg = [Inp]::FindDialog() }
+  Check 'Open… shows the native Open dialog' ($dlg -ne [IntPtr]::Zero)
+  if ($dlg -ne [IntPtr]::Zero) {
+    [Inp]::FocusDialog($dlg); [Inp]::TypeText($file); [Inp]::Tap(0x0D)
+    $s = WaitState { param($s) $s.doc.nodes.Count -gt 0 -and $s.doc.path -eq $file } 8000
+    Check 'opening through the dialog restores the saved nodes exactly' ($script:ok -and (($s.doc.nodes | ConvertTo-Json -Compress -Depth 6) -eq $savedNodes))
+  }
+  Remove-Item $file -ErrorAction SilentlyContinue
+
+  # ---- recovery after a hard kill, then the start-up offer
+  if (-not $SkipRecovery) {
+    [void](UiaClick 'Sphere')
+    $s = WaitState { param($s) $s.doc.dirty }
+    $pid0 = $s.doc.meta.projectId; $cnt = $s.doc.nodes.Count
+    Check 'edit after open marks the project dirty (autosave pending)' ($script:ok)
+    $s = WaitState { param($s) @($s.recovery | Where-Object { $_.projectId -eq $pid0 }).Count -eq 1 } 40000
+    Check 'autosave writes a recovery file within 40 s' ($script:ok)
+    $script:proc.Kill(); Start-Sleep -Milliseconds 800
+    Check 'process hard-killed (no shutdown code ran)' $script:proc.HasExited
+    $s = Launch '--resume'
+    $banner = WaitState { param($s) $null -ne (Uia 'Restore') } 8000
+    Check 'start-up after the kill offers the recovered work' ($script:ok)
+    [void](UiaClick 'Restore')
+    $s = WaitState { param($s) $s.doc.nodes.Count -eq $cnt -and $s.doc.dirty } 6000
+    Check 'Restore brings back the unsaved node (project dirty)' ($script:ok) ("nodes=$($s.doc.nodes.Count) expected $cnt")
+  }
+} catch {
+  Check 'harness ran to completion' $false $_.Exception.Message
+} finally {
+  Get-Process AnishapeStudio -ErrorAction SilentlyContinue | Stop-Process -Force
+}
+$fail = @($results | Where-Object { -not $_.pass }).Count
+$out = Join-Path $env:TEMP 'anishape-input-test-result.json'
+$results | ConvertTo-Json | Set-Content $out
+"{0} passed, {1} failed (result: {2})" -f ($results.Count - $fail), $fail, $out
+exit $(if ($fail) { 1 } else { 0 })

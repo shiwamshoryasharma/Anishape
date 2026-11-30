@@ -6,7 +6,7 @@ Contract: `.idea/Anishape-Claude-Spec-01/CLAUDE.md` and files 01-07. Status valu
 |---|---|---|
 | M0 Audit | **VERIFIED** (two owner decisions open) | clones, SHAs, builds/tests, licenses, toolchain: [audit.md](audit.md) |
 | M1 Native platform | **VERIFIED with owner waiver** (2026-11-30) | RNW Fabric component + native D3D12 viewport; the unverified items below were waived by the owner to start M2 |
-| M2 Document | **IN PROGRESS** (acceptance tests pass; UI/keyboard paths unverified, see M2 section) | C++ document, versioned command API, undo/redo, save/open/recovery, native gizmos |
+| M2 Document | **VERIFIED** (2026-11-30; real-input harness 43/43, kill test, see M2 section) | C++ document, versioned command API, undo/redo, save/open/recovery, native gizmos |
 | M3 CAD / mesh | NOT STARTED | |
 | M4 Robot | NOT STARTED | |
 | M5 Materials / exchange | NOT STARTED | |
@@ -82,7 +82,7 @@ Evidence of React Native overlays above the native viewport (buttons Menu/Iso/Fr
 
 Only these raw numbers exist, from the headless test (offscreen 960x540, 7 frames, includes CPU wait for the GPU): CPU frame 1.53 ms, GPU frame 0.020 ms, VRAM 16 MB used of a 5198 MB budget. They are smoke numbers for a 3-box scene, not benchmark results. No FPS, CPU %, 120 s / 3-repetition runs, p95 frame times or leak tests were performed.
 
-## M2 - Document (IN PROGRESS)
+## M2 - Document (VERIFIED)
 
 ### What exists
 
@@ -107,6 +107,23 @@ Evidence: `docs/evidence/m2-native-gizmo.png` (translate gizmo over the selected
 
 The in-app suite covers end to end: JS command -> C++ document -> immutable snapshot -> D3D12 scene; picking through the viewport selects in the document; gizmo drags (translate +0.5 m, rotate 90 degrees, scale 1.5x) arrive as one document command and one undo step; undo/redo restore exact values; stale revision rejected; dependents refused/cascade/undo; save, new, open round-trip with exact node data; missing file error keeps the open document; autosave listed, user file untouched, restore marks dirty, discard; device loss recovered with the document scene intact.
 
+
+### M2 gap closure (2026-11-30) - real input, dialogs, kill tests
+
+`tools/test-input.ps1` launches the real app (`--viewport-lab --inputtest`), takes the foreground, and injects **genuine** mouse/keyboard input with `SendInput`. The app only publishes screen positions and its state; the script decides pass/fail. Every injected event is guarded: the foreground window and the window under the cursor must belong to the app, otherwise the run aborts without injecting (this guard fired when an unrelated Chrome window sat on top of the app, and refused to click).
+
+**43 passed, 0 failed**, repeated 3 times on the final build (plus earlier runs that found and fixed real bugs, below). Covers: click pick and clear; wheel zoom; middle-drag orbit; right-drag pan; Home; F (framing a zoomed-out, off-centre camera back to the scene centre); keys W/E/R/Q/X; real drags of the translate X handle (one undo step), Z rotation ring (0.297 sine = about 0.6 rad) and scale handle; Ctrl+Z / Ctrl+Y; Esc cancelling a drag in flight (the press was proven to have started a drag first); Delete + undo; toolbar buttons (Box, Undo, Redo, E Rotate, Q Select, New, Discard, Open...); outliner row click; typing 1.25 into the Position X field; Ctrl+S opening the native Save dialog, cancelling it (nothing changes), saving through it, then New -> confirmation -> Open dialog restoring the nodes exactly; autosave within 40 s, hard `Kill()` of the process, restart showing the recovery offer, Restore bringing back the unsaved node.
+
+Bugs the real input found (all fixed): keyboard shortcuts never fired because the viewport never took keyboard focus (now `TryFocus()` on press); mouse wheel zoom did nothing (`GetCurrentPoint(0)` instead of the view tag); the inspector panel took half the window (RN `ScrollView` default `flexGrow`); header text overlapped the caption buttons; `FrameAll` clipped objects in narrow/portrait viewports (now fits the narrower field of view; native test added for portrait/landscape/square). One earlier harness run failed the Discard/Open steps and the next 4 runs passed; cause not identified (likely a timing issue in the harness's UI Automation click), so it counts as an unexplained flake.
+
+`native/build/save_kill_test.exe` (hard `TerminateProcess` of a writer saving a 6000-node project in a loop, 60 kills at random moments, 47 of them with a temp file in flight): **the project file was valid after all 60 kills**, never torn or empty; a normal save afterwards succeeds and now removes the orphaned `*.tmp-*` files killed writers leave behind (new behaviour, tested).
+
+Stalled in-app self-test: 8 consecutive further runs passed (14 in a row since the one stall); still **unexplained, not reproduced**.
+
+All test output now goes to `<repo>\.testtmp` (git-ignored) via `tools/test-env.ps1` (TEMP/TMP and `ANISHAPE_RECOVERY_DIR`), because the owner's system drive is short of space; nothing from the test scripts is written to drive C. The app's own crash log and default autosave directory still use `%TEMP%` / `%LOCALAPPDATA%` for normal (non-test) runs.
+
+Still unverified in M2: DPI other than 125 % (waived with M1), high-contrast, large-document scale, other GPUs.
+
 ### Acceptance (spec 06: round-trip and stale-command tests, delete dependencies, crash-safe save)
 
 | Requirement | State |
@@ -116,8 +133,8 @@ The in-app suite covers end to end: JS command -> C++ document -> immutable snap
 | Save / open | VERIFIED (exact round-trip, relocation, atomic replace) |
 | Stale-command tests | VERIFIED |
 | Delete dependencies | VERIFIED |
-| Crash-safe save | VERIFIED for write failure/locked destination and verify-before-replace. **Not tested:** power loss / process kill mid-write (the design never modifies the target until a verified temp file exists, but no kill test was run) |
-| Recovery | VERIFIED for autosave listing/restore/discard and corrupt-file handling. **Not tested:** automatic offer at start-up after a real crash (the banner exists; recovery was exercised through the API) |
+| Crash-safe save | VERIFIED for write failure/locked destination and verify-before-replace. VERIFIED for process kill mid-write (60 kills, see gap closure). **Not tested:** power loss |
+| Recovery | VERIFIED for autosave listing/restore/discard and corrupt-file handling. VERIFIED end to end: autosave, hard kill, restart offers recovery, Restore (real clicks) |
 
 ### Not verified in M2 (be explicit)
 

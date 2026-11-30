@@ -94,8 +94,14 @@ bool SaveProject(const fs::path& path, const Document& doc, std::string* err) {
   std::error_code ec;
   const fs::path dir = path.has_parent_path() ? path.parent_path() : fs::path(".");
   fs::create_directories(dir, ec);
+  // Temp files left by a process that was killed mid-save. A live writer holds its temp file open exclusively (share mode 0),
+  // so removing it fails harmlessly and it is left alone.
+  for (auto& entry : fs::directory_iterator(dir, ec)) {
+    const std::string n = entry.path().filename().string();
+    if (n.rfind(path.filename().string() + ".tmp-", 0) == 0) { std::error_code rec; fs::remove(entry.path(), rec); }
+  }
   std::mt19937_64 rng{std::random_device{}()};
-  const fs::path tmp = dir / (path.filename().string() + ".tmp-" + std::to_string(rng() % 1000000007ull));
+  const fs::path tmp =dir / (path.filename().string() + ".tmp-" + std::to_string(rng() % 1000000007ull));
   if (!WriteDurable(tmp, bytes, err)) { fs::remove(tmp, ec); return false; }
   Document back;
   if (!OpenProject(tmp, &back, &verr) || back.Hash() != doc.Hash()) {  // verify before replacing anything
@@ -117,6 +123,7 @@ bool SaveProject(const fs::path& path, const Document& doc, std::string* err) {
 // ---------------------------------------------------------------- autosave / recovery
 fs::path DefaultRecoveryDir() {
   wchar_t buf[MAX_PATH];
+  if (DWORD o = GetEnvironmentVariableW(L"ANISHAPE_RECOVERY_DIR", buf, MAX_PATH); o > 0 && o < MAX_PATH) return fs::path(buf);  // tests keep everything off drive C
   DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
   fs::path base = n ? fs::path(buf) : fs::temp_directory_path();
   return base / "Anishape" / "recovery";

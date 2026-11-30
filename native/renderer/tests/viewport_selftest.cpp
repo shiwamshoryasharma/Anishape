@@ -138,6 +138,17 @@ int main(int argc, char** argv) {
   std::vector<uint8_t> tiny;
   CHECK(r.ReadbackBgra(&tiny, &w, &h) && w == 640 && h == 360, "resize to 640x360 renders at new size");
   CHECK(CountDistinct(tiny) > 100, "resized frame still valid");
+  for (const auto& dims : {std::pair<uint32_t, uint32_t>{360, 720}, {640, 360}, {1000, 1000}}) {  // portrait, landscape, square
+    r.Resize(dims.first, dims.second);
+    r.FrameAll();
+    bool allInside = true;
+    for (const auto& o : r.Scene()) {
+      float px = -1, py = -1;
+      allInside = allInside && r.Project(o.position, &px, &py) && px > 0 && py > 0 && px < (float)dims.first && py < (float)dims.second;
+    }
+    CHECK(allInside, "FrameAll keeps every object centre inside a portrait/landscape/square viewport");
+  }
+  r.Resize(640, 360);
 
   printf("== telemetry\n");
   auto t = r.GetTelemetry();

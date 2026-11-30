@@ -888,7 +888,11 @@ void Renderer::FrameAll() {
     mx = {std::max(mx.x, o.position.x + o.size.x / 2), std::max(mx.y, o.position.y + o.size.y / 2), std::max(mx.z, o.position.z + o.size.z / 2)};
   }
   cam_.target = {(mn.x + mx.x) / 2, (mn.y + mx.y) / 2, (mn.z + mx.z) / 2};
-  cam_.distance = std::max(1.f, std::sqrt((mx.x - mn.x) * (mx.x - mn.x) + (mx.y - mn.y) * (mx.y - mn.y) + (mx.z - mn.z) * (mx.z - mn.z)) * 1.6f);
+  // Fit the bounding sphere into the narrower of the two fields of view (portrait viewports used to clip the scene).
+  const float r = 0.5f * std::sqrt((mx.x - mn.x) * (mx.x - mn.x) + (mx.y - mn.y) * (mx.y - mn.y) + (mx.z - mn.z) * (mx.z - mn.z));
+  const float aspect = height_ ? (float)width_ / (float)height_ : 1.f;
+  const float halfV = XMConvertToRadians(22.5f), halfH = std::atan(std::tan(halfV) * aspect);
+  cam_.distance = std::max(1.f, cam_.orthographic ? 2.4f * r / std::min(1.f, aspect) : 1.25f * r / std::sin(std::min(halfV, halfH)));
 }
 
 bool Renderer::Project(const XMFLOAT3& w, float* px, float* py) const {

@@ -7,7 +7,7 @@ import AnishapeViewport from './native/AnishapeViewportNativeComponent';
 import {
   AdapterInfo, DocNode, DocState, DocumentEvent, RecoveryItem, ViewportEvent, ViewportTelemetry, autosaveNow, command, docCommand, docState, getAdapters,
   getTelemetry, launchArgs, nativeAvailable, onDocumentEvent, onViewportEvent, projectNew, projectOpen, projectSave, quitApp, recoveryDiscard, recoveryList,
-  recoveryRestore, tempDir, testMinimizeRestore, writeReport,
+  recoveryRestore, tempDir, testMinimizeRestore, viewportProbe, windowGeometry, writeReport,
 } from './native/engine';
 import {C} from './theme';
 import {Btn, Chip, NumField, Row, Section} from './ui';
@@ -38,6 +38,9 @@ export default function ViewportLab() {
   const [recovery, setRecovery] = useState<RecoveryItem[]>([]);
   const [confirm, setConfirm] = useState<null | {kind: 'delete'; id: string; dependents: number} | {kind: 'discard'; next: 'new' | 'open'}>(null);
   const waiters = useRef<((e: ViewportEvent) => void)[]>([]);
+  const vpRef = useRef<View>(null);
+  const logRef = useRef<string[]>([]);
+  logRef.current = log;
   const push = (s: string) => setLog(l => [s, ...l].slice(0, 7));
 
   const refresh = useCallback(async () => { try { setDoc(await docState()); } catch {} }, []);
@@ -61,7 +64,7 @@ export default function ViewportLab() {
       else if (e.type === 'shortcut') { save(e.name === 'saveAs'); }
     });
     const i = setInterval(() => getTelemetry(ID).then(setT), 500);
-    launchArgs().then(a => { if (a.includes('--selftest')) { runSelfTest(); } });
+    launchArgs().then(a => { if (a.includes('--selftest')) { runSelfTest(); } else if (a.includes('--inputtest')) { runInputTestHost(a.includes('--resume')); } });
     return () => { offV(); offD(); clearInterval(i); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -90,6 +93,36 @@ export default function ViewportLab() {
       const w = (e: ViewportEvent) => { if (e.type === type) { clearTimeout(timer); resolve(e); } else { waiters.current.push(w); } };
       waiters.current.push(w);
     });
+
+
+  // ---------------------------------------------------------------- real-input test host (tools/test-input.ps1)
+  // The app only publishes where things are on screen and what state it is in; the PowerShell harness injects real
+  // mouse/keyboard input and decides pass/fail from this report. Nothing here simulates input.
+  async function runInputTestHost(resume: boolean) {
+    await sleep(800);
+    if (!resume) {
+      await projectNew();
+      await docCommand('scene.node.create', {kind: 'box', name: 'A', translation: [0, 0, 0.5]});
+      await docCommand('scene.node.create', {kind: 'cylinder', name: 'B', translation: [2.2, 0.6, 0.4], scale: [0.8, 0.8, 0.8]});
+      await docCommand('scene.node.create', {kind: 'sphere', name: 'C', translation: [-1.8, -1.2, 0.75]});
+      await docCommand('scene.select', {ids: []});
+      command(ID, {type: 'viewport.frame'});
+    }
+    let seq = 0;
+    if (!resume) {  // frame the scene once the layout has settled (the viewport size changes while the window appears)
+      let last = -1, stable = 0;
+      for (let i = 0; i < 40 && stable < 3; i++) { await sleep(250); const w = (await getTelemetry(ID))?.width ?? 0; stable = w === last && w > 0 ? stable + 1 : 0; last = w; }
+      command(ID, {type: 'viewport.frame'});
+    }
+    for (;;) {
+      try {
+        const [d, tm, geo, pr, rec] = await Promise.all([docState(), getTelemetry(ID), windowGeometry(), viewportProbe(ID), recoveryList()]);
+        const rect = await new Promise<any>(res => vpRef.current ? (vpRef.current as any).measureInWindow((x: number, y: number, w: number, h: number) => res({x, y, w, h})) : res(null));
+        await writeReport(JSON.stringify({running: true, inputtest: true, seq: seq++, doc: d, tel: tm, geo, probe: pr, rect, recovery: rec, log: logRef.current}));
+      } catch (e: any) { await writeReport(JSON.stringify({running: true, inputtest: true, seq: seq++, error: String(e?.message ?? e)})); }
+      await sleep(200);
+    }
+  }
 
   async function runSelfTest() {
     try {
@@ -285,7 +318,7 @@ export default function ViewportLab() {
 
   return (
     <View style={{flex: 1, backgroundColor: C.bg}}>
-      <View style={{height: 44, paddingHorizontal: 16, flexDirection: 'row', alignItems: 'center', gap: 12}}>
+      <View style={{height: 44, paddingLeft: 16, paddingRight: 150, flexDirection: 'row', alignItems: 'center', gap: 12}}>
         <Text style={{color: C.text, fontSize: 13, fontWeight: '800', letterSpacing: 4}}>ANISHAPE</Text>
         <Chip text="M2" color={C.accent2} />
         <Text style={{color: C.dim, fontSize: 12}}>{doc?.meta.name ?? '...'}{doc?.dirty ? ' *' : ''}{doc?.path ? `  -  ${doc.path}` : ''}</Text>
@@ -341,7 +374,7 @@ export default function ViewportLab() {
           <ScrollView contentContainerStyle={{paddingHorizontal: 8}}>
             {order.length === 0 && <Text style={{color: C.faint, fontSize: 12, padding: 8}}>Empty project. Add a shape from the toolbar, open a file, or press New.</Text>}
             {order.map(({n, depth}) => (
-              <Pressable key={n.id} onPress={() => cmd('scene.select', {ids: [n.id]})}
+              <Pressable key={n.id} accessibilityRole="button" accessibilityLabel={`Outliner ${n.name}`} onPress={() => cmd('scene.select', {ids: [n.id]})}
                 style={{height: 30, justifyContent: 'center', paddingLeft: 8 + depth * 14, borderRadius: 7, borderWidth: 1,
                   backgroundColor: doc?.selection[0] === n.id ? C.accent + '1c' : 'transparent', borderColor: doc?.selection[0] === n.id ? C.accent + '66' : 'transparent'}}>
                 <Text numberOfLines={1} style={{color: doc?.selection[0] === n.id ? C.text : C.dim, fontSize: 12.5}}>{n.kind === 'frame' ? '◇' : n.kind === 'sphere' ? '●' : n.kind === 'cylinder' ? '▮' : '■'}  {n.name}</Text>
@@ -350,28 +383,28 @@ export default function ViewportLab() {
           </ScrollView>
         </View>
 
-        <View style={{flex: 1, margin: 8, borderRadius: 8, overflow: 'hidden'}}>
+        <View ref={vpRef} collapsable={false} style={{flex: 1, margin: 8, borderRadius: 8, overflow: 'hidden'}}>
           <AnishapeViewport testID={ID} focusable style={{flex: 1}} />
         </View>
 
-        <ScrollView style={{width: panelW, backgroundColor: C.panel, borderLeftWidth: 1, borderLeftColor: C.line}} contentContainerStyle={{padding: 14, gap: 8}}>
+        <ScrollView style={{width: panelW, flexGrow: 0, flexShrink: 0, backgroundColor: C.panel, borderLeftWidth: 1, borderLeftColor: C.line}} contentContainerStyle={{padding: 14, gap: 8}}>
           {sel ? (<>
             <Section title="Inspector">
-              <TextInput key={sel.id + sel.name} defaultValue={sel.name} onEndEditing={e => { const v = e.nativeEvent.text.trim(); if (v && v !== sel.name) { cmd('scene.node.rename', {id: sel.id, name: v}); } }}
+              <TextInput accessibilityLabel="Node name" key={sel.id + sel.name} defaultValue={sel.name} onEndEditing={e => { const v = e.nativeEvent.text.trim(); if (v && v !== sel.name) { cmd('scene.node.rename', {id: sel.id, name: v}); } }}
                 style={{height: 30, borderRadius: 8, borderWidth: 1, borderColor: C.line, backgroundColor: '#ffffff08', color: C.text, paddingHorizontal: 10, paddingVertical: 0, fontSize: 13}} />
               <Row><Chip text={sel.kind} color={C.accent} />{sel.parent ? <Chip text="child" color={C.accent2} /> : null}</Row>
             </Section>
             <Section title="Position (m)">
               <Row>{['X', 'Y', 'Z'].map((ax, i) => (
-                <NumField key={ax} label={ax} color={[C.x, C.y, C.z][i]} value={sel.translation[i]} onCommit={v => { const tr = [...sel.translation]; tr[i] = v; upd({translation: tr}); }} />))}</Row>
+                <NumField key={ax} group="Position" label={ax} color={[C.x, C.y, C.z][i]} value={sel.translation[i]} onCommit={v => { const tr = [...sel.translation]; tr[i] = v; upd({translation: tr}); }} />))}</Row>
             </Section>
             <Section title="Rotation (deg, roll/pitch/yaw)">
               <Row>{['X', 'Y', 'Z'].map((ax, i) => (
-                <NumField key={ax} label={ax} color={[C.x, C.y, C.z][i]} value={rpy[i]} onCommit={v => { const r = [...rpy]; r[i] = v; upd({rpy: r.map(deg2rad)}); }} />))}</Row>
+                <NumField key={ax} group="Rotation" label={ax} color={[C.x, C.y, C.z][i]} value={rpy[i]} onCommit={v => { const r = [...rpy]; r[i] = v; upd({rpy: r.map(deg2rad)}); }} />))}</Row>
             </Section>
             <Section title="Size / scale">
               <Row>{['X', 'Y', 'Z'].map((ax, i) => (
-                <NumField key={ax} label={ax} color={[C.x, C.y, C.z][i]} value={sel.scale[i]} onCommit={v => { const s = [...sel.scale]; s[i] = Math.max(0.001, v); upd({scale: s}); }} />))}</Row>
+                <NumField key={ax} group="Scale" label={ax} color={[C.x, C.y, C.z][i]} value={sel.scale[i]} onCommit={v => { const s = [...sel.scale]; s[i] = Math.max(0.001, v); upd({scale: s}); }} />))}</Row>
             </Section>
             <Section title="Material">
               <Row gap={6}>{swatches.map((s, i) => (

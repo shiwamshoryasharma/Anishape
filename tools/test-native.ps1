@@ -12,6 +12,7 @@ $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
 cmd /c "`"$vcvars`" >nul && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] } }
 
 $build = Join-Path $root 'native\build'
+. (Join-Path $PSScriptRoot 'test-env.ps1')  # after vcvars, which would otherwise leave TEMP on the system drive
 cmake -S "$root\native" -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release
 if ($LASTEXITCODE) { throw 'cmake configure failed' }
 cmake --build $build

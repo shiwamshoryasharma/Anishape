@@ -17,6 +17,8 @@ export function Btn({label, icon, onPress, active, disabled, tone, style, compac
   const spring = (v: number) => Animated.spring(s, {toValue: v, useNativeDriver: true, speed: 40, bounciness: 6}).start();
   return (
     <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
       disabled={disabled}
       onPress={onPress}
       onPressIn={() => spring(0.94)}
@@ -102,7 +104,8 @@ export function Slider({value, min, max, onChange, color = C.accent}: {value: nu
   );
 }
 
-export function NumField({label, value, onCommit, color = C.dim}: {label: string; value: number; onCommit: (v: number) => void; color?: string}) {
+export function NumField({label, value, onCommit, color = C.dim, group}: {label: string; value: number; onCommit: (v: number) => void; color?: string; group?: string}) {
+  const a11y = group ? `${group} ${label}` : label;
   const fmt = (v: number) => String(Math.round(v * 1000) / 1000);
   const [txt, setTxt] = useState(fmt(value));
   const [focus, setFocus] = useState(false);
@@ -115,12 +118,13 @@ export function NumField({label, value, onCommit, color = C.dim}: {label: string
     <View style={{flex: 1, flexDirection: 'row', alignItems: 'center', height: 30, borderRadius: 8, backgroundColor: '#ffffff08', borderWidth: 1, borderColor: focus ? C.accent : C.line}}>
       <Text style={{width: 20, textAlign: 'center', color, fontSize: 11, fontWeight: '800'}}>{label}</Text>
       <TextInput
+        accessibilityLabel={a11y}
         value={txt} onChangeText={setTxt} onFocus={() => setFocus(true)}
         onBlur={() => { setFocus(false); commit(); }} onSubmitEditing={commit}
         selectTextOnFocus
         style={{flex: 1, color: C.text, fontSize: 12.5, paddingVertical: 0, paddingHorizontal: 2, height: 28}} />
-      <Pressable onPress={() => onCommit(value - 0.1)} style={{paddingHorizontal: 4}}><Text style={{color: C.faint}}>−</Text></Pressable>
-      <Pressable onPress={() => onCommit(value + 0.1)} style={{paddingHorizontal: 4}}><Text style={{color: C.faint}}>+</Text></Pressable>
+      <Pressable accessibilityRole="button" accessibilityLabel={`${a11y} decrease`} onPress={() => onCommit(value - 0.1)} style={{paddingHorizontal: 4}}><Text style={{color: C.faint}}>−</Text></Pressable>
+      <Pressable accessibilityRole="button" accessibilityLabel={`${a11y} increase`} onPress={() => onCommit(value + 0.1)} style={{paddingHorizontal: 4}}><Text style={{color: C.faint}}>+</Text></Pressable>
     </View>
   );
 }

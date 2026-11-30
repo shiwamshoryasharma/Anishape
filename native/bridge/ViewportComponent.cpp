@@ -11,6 +11,7 @@
 #include <chrono>
 #include <deque>
 #include <functional>
+#include <future>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -142,6 +143,38 @@ class ViewportHost : public std::enable_shared_from_this<ViewportHost> {
   void Invalidate() { dirty_ = true; SetEvent(wake_); }
 
   std::string TelemetryJson() { std::lock_guard l(mu_); return telemetryJson_; }
+
+  /// Input-test support: where things are on screen, in viewport pixels (computed on the render thread; blocks up to 2 s).
+  std::string ProbeJson() {
+    auto prom = std::make_shared<std::promise<std::string>>();
+    auto fut = prom->get_future();
+    Post([prom](Renderer& r) {
+      Json o = Json::MakeObject();
+      auto arr = Json::MakeArray();
+      for (const auto& so : r.Scene()) {
+        float px = 0, py = 0;
+        if (!r.Project(so.position, &px, &py)) continue;
+        arr.Push(Json::MakeObject().Set("id", bridge::UuidOf(so.id)).Set("px", (double)px).Set("py", (double)py));
+      }
+      o.Set("objects", std::move(arr));
+      auto handles = Json::MakeArray(), rings = Json::MakeArray(), ring2 = Json::MakeArray();
+      for (int a = 0; a < 3; a++) {
+        float x = 0, y = 0, x2 = 0, y2 = 0;
+        const bool hh = r.GizmoHandlePixel(a, &x, &y);
+        handles.Push(Json::MakeObject().Set("ok", hh).Set("px", (double)x).Set("py", (double)y));
+        const bool rr = r.GizmoRingPixel(a, 0.6f, &x, &y) & r.GizmoRingPixel(a, 1.2f, &x2, &y2);
+        rings.Push(Json::MakeObject().Set("ok", rr).Set("px", (double)x).Set("py", (double)y).Set("px2", (double)x2).Set("py2", (double)y2));
+      }
+      o.Set("handles", std::move(handles)).Set("rings", std::move(rings));
+      o.Set("gizmoMode", (double)(int)r.GetGizmoMode()).Set("gizmoLocal", r.GizmoLocal()).Set("gizmoActive", r.GizmoActive());
+      o.Set("camera", Json::MakeObject().Set("yaw", (double)r.Camera().yaw).Set("pitch", (double)r.Camera().pitch)
+                                         .Set("distance", (double)r.Camera().distance).Set("tx", (double)r.Camera().target.x)
+                                         .Set("ty", (double)r.Camera().target.y).Set("tz", (double)r.Camera().target.z));
+      prom->set_value(o.Dump());
+    });
+    if (fut.wait_for(std::chrono::seconds(2)) != std::future_status::ready) return "{}";
+    return fut.get();
+  }
 
   /// UI thread: (re)create the composition graphics device + drawing surface for the current D3D11 device / target size.
   void BindSurface() {
@@ -423,6 +456,7 @@ void WireInput(const rn::ComponentView& view, ViewState* st) {
   view.PointerPressed([st, tag](auto const& sender, input::PointerRoutedEventArgs const& a) {
     auto pt = a.GetCurrentPoint(tag);
     auto p = pt.Properties();
+    sender.as<rn::Composition::ComponentView>().TryFocus();  // keyboard shortcuts need focus; a click in the viewport takes it
     st->down[0] = p.IsLeftButtonPressed();
     st->down[1] = p.IsMiddleButtonPressed();
     st->down[2] = p.IsRightButtonPressed();
@@ -473,9 +507,9 @@ void WireInput(const rn::ComponentView& view, ViewState* st) {
     }
     a.Handled(true);
   });
-  view.PointerWheelChanged([st](auto const&, input::PointerRoutedEventArgs const& a) {
+  view.PointerWheelChanged([st, tag](auto const&, input::PointerRoutedEventArgs const& a) {
     if (!st->host) return;
-    float ticks = a.GetCurrentPoint(0).Properties().MouseWheelDelta() / 120.0f;
+    float ticks = a.GetCurrentPoint(tag).Properties().MouseWheelDelta() / 120.0f;
     st->host->Post([ticks](Renderer& r) { r.Zoom(ticks); });
     a.Handled(true);
   });
@@ -601,7 +635,33 @@ struct AnishapeEngineModule {
 
   REACT_METHOD(Quit, L"quit")
   void Quit() noexcept {
-    if (wcsstr(GetCommandLineW(), L"--selftest")) ExitProcess(0);  // only in self-test mode
+    if (wcsstr(GetCommandLineW(), L"--selftest") || wcsstr(GetCommandLineW(), L"--inputtest")) ExitProcess(0);  // only in test modes
+  }
+
+  // Input-test support (only with --inputtest): where this app's client area is on screen, and what the viewport shows.
+  REACT_METHOD(WindowGeometry, L"windowGeometry")
+  void WindowGeometry(rn::ReactPromise<std::string>&& p) noexcept {
+    if (!wcsstr(GetCommandLineW(), L"--inputtest")) { p.Reject(rn::ReactError{"UNSUPPORTED", "input-test mode only"}); return; }
+    HWND w = FindWindowW(nullptr, L"Anishape");
+    DWORD pid = 0;
+    if (w) GetWindowThreadProcessId(w, &pid);
+    if (!w || pid != GetCurrentProcessId()) { p.Reject(rn::ReactError{"NO_WINDOW", "app window not found"}); return; }
+    RECT rc{};
+    GetClientRect(w, &rc);
+    POINT o{0, 0};
+    ClientToScreen(w, &o);
+    char b[256];
+    snprintf(b, sizeof(b), "{\"hwnd\":%llu,\"pid\":%lu,\"clientX\":%ld,\"clientY\":%ld,\"clientW\":%ld,\"clientH\":%ld,\"dpi\":%u}", (unsigned long long)(uintptr_t)w,
+             (unsigned long)pid, o.x, o.y, rc.right, rc.bottom, GetDpiForWindow(w));
+    p.Resolve(b);
+  }
+
+  REACT_METHOD(ViewportProbe, L"viewportProbe")
+  void ViewportProbe(std::string viewportId, rn::ReactPromise<std::string>&& p) noexcept {
+    if (!wcsstr(GetCommandLineW(), L"--inputtest")) { p.Reject(rn::ReactError{"UNSUPPORTED", "input-test mode only"}); return; }
+    auto h = FindHost(viewportId);
+    if (!h) { p.Resolve("{}"); return; }
+    std::thread([p = std::move(p), h]() mutable { p.Resolve(h->ProbeJson()); }).detach();
   }
 
   REACT_METHOD(GetTelemetry, L"telemetry")

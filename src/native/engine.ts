@@ -18,6 +18,8 @@ type Raw = {
   testMinimizeRestore(): Promise<string>;
   launchArgs(): Promise<string>;
   writeReport(json: string): Promise<string>;
+  windowGeometry(): Promise<string>;
+  viewportProbe(viewportId: string): Promise<string>;
   quit(): void;
 };
 const raw = NativeModules.AnishapeEngine as Raw | undefined;
@@ -113,3 +115,6 @@ export const launchArgs = async (): Promise<string> => (raw ? raw.launchArgs() :
 export const writeReport = (json: string) => raw?.writeReport(json);
 export const testMinimizeRestore = async (): Promise<string> => (raw ? raw.testMinimizeRestore() : 'unavailable');
 export const quitApp = () => raw?.quit();
+/** --inputtest only: client-area origin on screen + DPI, and the viewport's on-screen anchors (see tools/test-input.ps1). */
+export const windowGeometry = async (): Promise<any> => JSON.parse(await raw!.windowGeometry());
+export const viewportProbe = async (id: string): Promise<any> => JSON.parse(await raw!.viewportProbe(id));

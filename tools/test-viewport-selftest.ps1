@@ -2,6 +2,7 @@
 # JSON report written by the app itself, prints it and returns a non-zero exit code on failure.
 param([string]$AppDir = (Join-Path (Split-Path $PSScriptRoot -Parent) 'dist\Anishape-win-x64'), [int]$TimeoutSec = 90)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'test-env.ps1')
 $report = Join-Path $env:TEMP 'anishape-m1-selftest.json'
 Remove-Item $report -ErrorAction SilentlyContinue
 Get-Process AnishapeStudio -ErrorAction SilentlyContinue | Stop-Process -Force

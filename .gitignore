@@ -89,3 +89,5 @@ shot*.png
 native/build/
 geometry-testing-files/
 .idea/
+
+.testtmp/

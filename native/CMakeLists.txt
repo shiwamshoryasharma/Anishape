@@ -29,3 +29,8 @@ target_link_libraries(anishape_scenebuild PUBLIC anishape_core)
 add_executable(document_tests tests/document_tests.cpp)
 target_link_libraries(document_tests PRIVATE anishape_persistence anishape_scenebuild anishape_core)
 add_test(NAME document_tests COMMAND document_tests)
+
+# process-kill-during-save test (hard kills a writer at random moments)
+add_executable(save_kill_test tests/save_kill_test.cpp)
+target_link_libraries(save_kill_test PRIVATE anishape_persistence anishape_core)
+add_test(NAME save_kill_test COMMAND save_kill_test 40)
