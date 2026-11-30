@@ -1,0 +1,566 @@
+#include "pch.h"
+#include "ViewportComponent.h"
+
+#include <winrt/Windows.Data.Json.h>
+#include <winrt/Windows.System.h>
+#include <winrt/Microsoft.ReactNative.Composition.Input.h>
+#include <cstdarg>
+#include <cstdio>
+
+#include <atomic>
+#include <chrono>
+#include <deque>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <thread>
+
+#include "NativeModules.h"
+#include "../renderer/d3d12/Renderer.h"
+#include "../renderer/d3d12/D3D11Interop.h"
+#include <winrt/Microsoft.Graphics.DirectX.h>
+
+namespace rn = winrt::Microsoft::ReactNative;
+namespace comp = winrt::Microsoft::UI::Composition;
+namespace input = winrt::Microsoft::ReactNative::Composition::Input;
+
+// Microsoft.UI.Composition ABI interop is not shipped as a C++ header (only WinRT projections), so the interfaces from
+// Microsoft.UI.Composition.Interop.h that we need are declared locally by IID (layout copied from the SDK header).
+MIDL_INTERFACE("FAB19398-6D19-4D8A-B752-8F096C396069")
+ICompositorInteropLocal : public IUnknown {
+  virtual HRESULT STDMETHODCALLTYPE CreateGraphicsDevice(IUnknown* renderingDevice, IUnknown** result) = 0;
+};
+MIDL_INTERFACE("2D6355C2-AD57-4EAE-92E4-4C3EFF65D578")
+ICompositionDrawingSurfaceInteropLocal : public IUnknown {
+  virtual HRESULT STDMETHODCALLTYPE BeginDraw(const RECT* updateRect, REFIID iid, void** updateObject, POINT* updateOffset) = 0;
+  virtual HRESULT STDMETHODCALLTYPE EndDraw() = 0;
+  virtual HRESULT STDMETHODCALLTYPE Resize(SIZE sizePixels) = 0;
+  virtual HRESULT STDMETHODCALLTYPE Scroll(const RECT* scrollRect, const RECT* clipRect, int offsetX, int offsetY) = 0;
+  virtual HRESULT STDMETHODCALLTYPE ResumeDraw() = 0;
+  virtual HRESULT STDMETHODCALLTYPE SuspendDraw() = 0;
+};
+
+namespace anishape::bridge {
+namespace {
+
+void ProbeLog(const char* fmt, ...) {
+  char path[MAX_PATH];
+  GetTempPathA(MAX_PATH, path);
+  strcat_s(path, "anishape-m1-probe.log");
+  FILE* f = nullptr;
+  if (fopen_s(&f, path, "ab") == 0 && f) {
+    va_list a;
+    va_start(a, fmt);
+    vfprintf(f, fmt, a);
+    va_end(a);
+    fputc(10, f);
+    fclose(f);
+  }
+}
+
+using render::Renderer;
+
+// ---------------------------------------------------------------- JS event channel
+std::mutex g_ctxMutex;
+rn::ReactContext g_context{nullptr};
+
+void EmitToJs(const std::string& json) {
+  std::lock_guard lock(g_ctxMutex);
+  if (g_context) g_context.EmitJSEvent(L"RCTDeviceEventEmitter", L"anishapeViewport", std::wstring(winrt::to_hstring(json)));
+}
+
+// ---------------------------------------------------------------- viewport host (owns the render thread)
+// Presentation: D3D12 renders into a shared texture; the render thread copies it into a Microsoft.UI.Composition
+// CompositionDrawingSurface through D3D11 interop. This keeps the viewport inside the RNW composition tree, so React
+// Native overlays (menus, tooltips) draw above it. (Microsoft.UI.Composition has no swap-chain surface API.)
+class ViewportHost : public std::enable_shared_from_this<ViewportHost> {
+ public:
+  ViewportHost(comp::Compositor compositor, comp::SpriteVisual visual, winrt::Microsoft::UI::Dispatching::DispatcherQueue uiQueue)
+      : compositor_(compositor), visual_(visual), ui_(uiQueue) {
+    wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  }
+  ~ViewportHost() { Stop(); CloseHandle(wake_); }
+
+  void Start() { thread_ = std::thread([this] { Run(); }); }
+  void Stop() {
+    stop_ = true;
+    if (wake_) SetEvent(wake_);
+    if (thread_.joinable()) thread_.join();
+  }
+
+  void SetId(const std::string& id) { std::lock_guard l(mu_); id_ = id; }
+  std::string Id() { std::lock_guard l(mu_); return id_; }
+
+  // UI thread: layout is in DIPs; the render target is sized in physical pixels.
+  void SetLayout(float wDip, float hDip, float scale) {
+    visual_.Size({wDip, hDip});
+    uint32_t pw = (uint32_t)std::max(1.0f, std::round(wDip * scale)), ph = (uint32_t)std::max(1.0f, std::round(hDip * scale));
+    {
+      std::lock_guard l(mu_);
+      pendingW_ = pw;
+      pendingH_ = ph;
+      scale_ = scale;
+    }
+    if (wDip > 8 && hDip > 8) sizeValid_ = true;
+    Invalidate();
+  }
+  float Scale() { std::lock_guard l(mu_); return scale_; }
+
+  void Post(std::function<void(Renderer&)> op) {
+    { std::lock_guard l(mu_); ops_.push_back(std::move(op)); }
+    Invalidate();
+  }
+  void Invalidate() { dirty_ = true; SetEvent(wake_); }
+
+  std::string TelemetryJson() { std::lock_guard l(mu_); return telemetryJson_; }
+
+  /// UI thread: (re)create the composition graphics device + drawing surface for the current D3D11 device / target size.
+  void BindSurface() {
+    Microsoft::WRL::ComPtr<ID3D11Device> dev;
+    uint32_t w, h, gen;
+    {
+      std::lock_guard l(mu_);
+      dev = d3d11Device_;
+      w = targetW_;
+      h = targetH_;
+      gen = deviceGen_;
+    }
+    if (!dev || !w || !h) return;
+    try {
+      if (surface_ && boundGen_ == gen) {  // same device: only resize the surface
+        surface_.Resize({(int32_t)w, (int32_t)h});
+        std::lock_guard l(mu_);
+        surfaceW_ = w;
+        surfaceH_ = h;
+        Invalidate();
+        return;
+      }
+      auto unk = winrt::get_unknown(compositor_);
+      winrt::com_ptr<ICompositorInteropLocal> ci;
+      if (FAILED(unk->QueryInterface(__uuidof(ICompositorInteropLocal), ci.put_void()))) { ProbeLog("QI ICompositorInterop failed"); return; }
+      winrt::com_ptr<IUnknown> gdAbi;
+      HRESULT hr = ci->CreateGraphicsDevice(dev.Get(), gdAbi.put());
+      if (FAILED(hr)) { ProbeLog("CreateGraphicsDevice hr=0x%08X", (unsigned)hr); return; }
+      comp::CompositionGraphicsDevice gd{nullptr};
+      winrt::copy_from_abi(gd, gdAbi.get());
+      surface_ = gd.CreateDrawingSurface({(float)w, (float)h},winrt::Microsoft::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                                         winrt::Microsoft::Graphics::DirectX::DirectXAlphaMode::Premultiplied);
+      graphicsDevice_ = gd;
+      winrt::com_ptr<ICompositionDrawingSurfaceInteropLocal> si;
+      if (FAILED(winrt::get_unknown(surface_)->QueryInterface(__uuidof(ICompositionDrawingSurfaceInteropLocal), si.put_void()))) {
+        ProbeLog("QI ICompositionDrawingSurfaceInterop failed");
+        return;
+      }
+      auto brush = compositor_.CreateSurfaceBrush(surface_);
+      brush.Stretch(comp::CompositionStretch::Fill);
+      visual_.Brush(brush);
+      {
+        std::lock_guard l(mu_);
+        surfaceInterop_ = si;
+        surfaceW_ = w;
+        surfaceH_ = h;
+      }
+      boundGen_ = gen;
+      ProbeLog("composition drawing surface bound %ux%u (device generation %u)", w, h, gen);
+      Invalidate();
+    } catch (winrt::hresult_error const& e) {
+      ProbeLog("BindSurface exception 0x%08X", (unsigned)e.code().value);
+    }
+  }
+
+ private:
+  void PostBind() {
+    std::weak_ptr<ViewportHost> weak = shared_from_this();
+    ui_.TryEnqueue([weak] { if (auto s = weak.lock()) s->BindSurface(); });
+  }
+
+  // Render thread: copy the freshly rendered shared texture into the composition surface.
+  void PresentToSurface(render::D3D11Interop& dx) {
+    winrt::com_ptr<ICompositionDrawingSurfaceInteropLocal> si;
+    uint32_t sw, sh;
+    {
+      std::lock_guard l(mu_);
+      si = surfaceInterop_;
+      sw = surfaceW_;
+      sh = surfaceH_;
+    }
+    if (!si || dx.Width() != sw || dx.Height() != sh) return;  // surface not (yet) resized to the new target
+    RECT rc{0, 0, (LONG)sw, (LONG)sh};
+    POINT off{};
+    ID3D11Texture2D* tex = nullptr;
+    if (SUCCEEDED(si->BeginDraw(&rc, __uuidof(ID3D11Texture2D), (void**)&tex, &off)) && tex) {
+      dx.CopyTo(tex, off.x, off.y);
+      tex->Release();
+      si->EndDraw();
+    }
+  }
+
+  void Run() {
+    while (!stop_ && !sizeValid_) WaitForSingleObject(wake_, 100);
+    if (stop_) return;
+    Renderer r;
+    render::D3D11Interop dx;
+    render::Options o;
+    o.composition = false;
+    o.sharedTarget = true;
+    { std::lock_guard l(mu_); o.width = pendingW_; o.height = pendingH_; }
+    std::string err;
+    if (!r.Init(o, &err) || !dx.Init(r.AdapterLuid(), &err)) {
+      std::lock_guard l(mu_);
+      telemetryJson_ = "{\"error\":\"" + err + "\"}";
+      EmitToJs("{\"type\":\"error\",\"message\":\"" + err + "\"}");
+      return;
+    }
+    uint32_t lastRecreations = 0;
+    auto retarget = [&] {
+      std::string e;
+      const uint32_t rec = r.GetTelemetry().deviceRecreations;
+      const bool recovered = rec != lastRecreations;
+      if (recovered) {  // device loss: rebuild the D3D11 side as well (a stale D3D11 device cannot open the new shared texture)
+        lastRecreations = rec;
+        dx.Shutdown();
+        if (!dx.Init(r.AdapterLuid(), &e)) { EmitToJs("{\"type\":\"error\",\"message\":\"D3D11 interop: " + e + "\"}"); return; }
+      }
+      if (!dx.OpenShared(r.CreateSharedTargetHandle(), &e)) { EmitToJs("{\"type\":\"error\",\"message\":\"shared texture: " + e + "\"}"); return; }
+      {
+        std::lock_guard l(mu_);
+        d3d11Device_ = dx.Device();
+        targetW_ = dx.Width();
+        targetH_ = dx.Height();
+        if (recovered) { ++deviceGen_; surfaceInterop_ = nullptr; }
+      }
+      PostBind();
+      if (recovered) EmitToJs("{\"type\":\"deviceRecreated\"}");
+    };
+    r.onTargetRecreated = retarget;
+    { std::lock_guard l(mu_); ++deviceGen_; }
+    retarget();
+    EmitToJs("{\"type\":\"ready\",\"adapter\":\"" + r.GetTelemetry().adapter + "\"}");
+
+    using clock = std::chrono::steady_clock;
+    auto lastStats = clock::now();
+    uint32_t framesInWindow = 0;
+    float fps = 0;
+    dirty_ = true;
+    while (!stop_) {
+      WaitForSingleObject(wake_, dirty_ ? 0 : 250);  // idle: wake only for work or the 2 Hz stats tick
+      std::deque<std::function<void(Renderer&)>> ops;
+      uint32_t pw, ph;
+      {
+        std::lock_guard l(mu_);
+        ops.swap(ops_);
+        pw = pendingW_;
+        ph = pendingH_;
+      }
+      if (pw != r.Width() || ph != r.Height()) { r.Resize(pw, ph); dirty_ = true; }
+      for (auto& op : ops) op(r);
+      if (dirty_.exchange(false)) {
+        const auto t0 = clock::now();
+        r.RenderFrame();
+        PresentToSurface(dx);
+        ++framesInWindow;
+        const auto minFrame = std::chrono::microseconds(1000000 / 120);  // default cap 120 fps
+        const auto spent = clock::now() - t0;
+        if (spent < minFrame) std::this_thread::sleep_for(minFrame - spent);
+      }
+      const auto now = clock::now();
+      if (now - lastStats >= std::chrono::milliseconds(500)) {
+        fps = framesInWindow / std::chrono::duration<float>(now - lastStats).count();
+        framesInWindow = 0;
+        lastStats = now;
+        auto t = r.GetTelemetry();
+        char buf[640];
+        snprintf(buf, sizeof(buf),
+                 "{\"adapter\":\"%s\",\"width\":%u,\"height\":%u,\"fps\":%.1f,\"cpuFrameMs\":%.3f,\"gpuFrameMs\":%.3f,\"vramUsedMB\":%llu,\"vramBudgetMB\":%llu,"
+                 "\"frames\":%llu,\"deviceRecreations\":%u,\"selected\":%u,\"ortho\":%s}",
+                 t.adapter.c_str(), t.width, t.height, fps, t.cpuFrameMs, t.gpuFrameMs, (unsigned long long)(t.vramLocalUsed >> 20),
+                 (unsigned long long)(t.vramLocalBudget >> 20), (unsigned long long)t.frames, t.deviceRecreations, r.Selected(),
+                 r.Camera().orthographic ? "true" : "false");
+        std::lock_guard l(mu_);
+        telemetryJson_ = buf;
+      }
+    }
+    r.onTargetRecreated = nullptr;
+    { std::lock_guard l(mu_); surfaceInterop_ = nullptr; d3d11Device_.Reset(); }
+    dx.Shutdown();
+    r.Shutdown();
+  }
+
+  comp::Compositor compositor_{nullptr};
+  comp::SpriteVisual visual_{nullptr};
+  winrt::Microsoft::UI::Dispatching::DispatcherQueue ui_{nullptr};
+  comp::CompositionGraphicsDevice graphicsDevice_{nullptr};
+  comp::CompositionDrawingSurface surface_{nullptr};
+  uint32_t boundGen_ = 0;  // UI thread only
+  std::thread thread_;
+  HANDLE wake_ = nullptr;
+  std::atomic<bool> stop_{false}, dirty_{false}, sizeValid_{false};
+  std::mutex mu_;
+  std::deque<std::function<void(Renderer&)>> ops_;
+  uint32_t pendingW_ = 1, pendingH_ = 1, targetW_ = 0, targetH_ = 0, surfaceW_ = 0, surfaceH_ = 0, deviceGen_ = 0;
+  float scale_ = 1.0f;
+  std::string id_;
+  std::string telemetryJson_ = "{}";
+  Microsoft::WRL::ComPtr<ID3D11Device> d3d11Device_;
+  winrt::com_ptr<ICompositionDrawingSurfaceInteropLocal> surfaceInterop_;
+};
+
+std::mutex g_hostsMutex;
+std::map<std::string, std::weak_ptr<ViewportHost>> g_hosts;
+
+std::shared_ptr<ViewportHost> FindHost(const std::string& id) {
+  std::lock_guard l(g_hostsMutex);
+  auto it = g_hosts.find(id);
+  if (it != g_hosts.end()) return it->second.lock();
+  if (id.empty() && !g_hosts.empty()) return g_hosts.begin()->second.lock();
+  return nullptr;
+}
+
+// ---------------------------------------------------------------- per-view state (UI thread only)
+struct ViewState : winrt::implements<ViewState, winrt::Windows::Foundation::IInspectable> {
+  std::shared_ptr<ViewportHost> host;
+  bool down[3] = {false, false, false};  // left, middle, right
+  winrt::Windows::Foundation::Point last{0, 0}, downPos{0, 0};
+  bool dragged = false;
+};
+
+void EmitSelection(const std::string& viewportId, uint32_t id) {
+  EmitToJs("{\"type\":\"selection\",\"viewportId\":\"" + viewportId + "\",\"id\":" + std::to_string(id) + "}");
+}
+
+void WireInput(const rn::ComponentView& view, ViewState* st) {
+  const int32_t tag = view.Tag();
+  view.PointerPressed([st, tag](auto const& sender, input::PointerRoutedEventArgs const& a) {
+    auto pt = a.GetCurrentPoint(tag);
+    auto p = pt.Properties();
+    st->down[0] = p.IsLeftButtonPressed();
+    st->down[1] = p.IsMiddleButtonPressed();
+    st->down[2] = p.IsRightButtonPressed();
+    st->last = st->downPos = pt.Position();
+    st->dragged = false;
+    sender.as<rn::Composition::ComponentView>().CapturePointer(a.Pointer());
+    a.Handled(true);
+  });
+  view.PointerMoved([st, tag](auto const&, input::PointerRoutedEventArgs const& a) {
+    if (!st->host || !(st->down[0] || st->down[1] || st->down[2])) return;
+    auto pos = a.GetCurrentPoint(tag).Position();
+    float s = st->host->Scale();
+    float dx = (pos.X - st->last.X) * s, dy = (pos.Y - st->last.Y) * s;
+    st->last = pos;
+    if (std::abs(pos.X - st->downPos.X) + std::abs(pos.Y - st->downPos.Y) > 3.0f) st->dragged = true;
+    if (!st->dragged) return;
+    const bool shift = (a.KeyModifiers() & winrt::Windows::System::VirtualKeyModifiers::Shift) == winrt::Windows::System::VirtualKeyModifiers::Shift;
+    const bool alt = (a.KeyModifiers() & winrt::Windows::System::VirtualKeyModifiers::Menu) == winrt::Windows::System::VirtualKeyModifiers::Menu;
+    if (st->down[1] || (st->down[0] && alt)) {
+      if (shift) st->host->Post([dx, dy](Renderer& r) { r.Pan(dx, dy); });
+      else st->host->Post([dx, dy](Renderer& r) { r.Orbit(dx, dy); });
+    } else if (st->down[2]) {
+      st->host->Post([dx, dy](Renderer& r) { r.Pan(dx, dy); });
+    }
+    a.Handled(true);
+  });
+  view.PointerReleased([st, tag](auto const& sender, input::PointerRoutedEventArgs const& a) {
+    auto pt = a.GetCurrentPoint(tag);
+    const bool wasLeftClick = st->down[0] && !st->dragged;
+    st->down[0] = st->down[1] = st->down[2] = false;
+    sender.as<rn::Composition::ComponentView>().ReleasePointerCapture(a.Pointer());
+    if (wasLeftClick && st->host) {
+      float s = st->host->Scale();
+      float px = pt.Position().X * s, py = pt.Position().Y * s;
+      auto host = st->host;
+      host->Post([px, py, host](Renderer& r) {
+        uint32_t id = r.Pick(px, py);
+        r.Select(id);
+        EmitSelection(host->Id(), id);
+      });
+    }
+    a.Handled(true);
+  });
+  view.PointerWheelChanged([st](auto const&, input::PointerRoutedEventArgs const& a) {
+    if (!st->host) return;
+    float ticks = a.GetCurrentPoint(0).Properties().MouseWheelDelta() / 120.0f;
+    st->host->Post([ticks](Renderer& r) { r.Zoom(ticks); });
+    a.Handled(true);
+  });
+  view.KeyDown([st](auto const&, input::KeyRoutedEventArgs const& a) {
+    if (!st->host) return;
+    using K = winrt::Windows::System::VirtualKey;
+    switch (a.Key()) {
+      case K::F: st->host->Post([](Renderer& r) { r.FrameAll(); }); a.Handled(true); break;
+      case K::Home: st->host->Post([](Renderer& r) { r.Camera() = render::OrbitCamera{}; }); a.Handled(true); break;
+      default: break;
+    }
+  });
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------- native module (typed commands / telemetry / adapters)
+REACT_MODULE(AnishapeEngineModule, L"AnishapeEngine")
+struct AnishapeEngineModule {
+  REACT_INIT(Init)
+  void Init(rn::ReactContext const& ctx) noexcept {
+    std::lock_guard l(g_ctxMutex);
+    g_context = ctx;
+  }
+
+  REACT_METHOD(GetAdapters, L"getAdapters")
+  void GetAdapters(rn::ReactPromise<std::string>&& p) noexcept { p.Resolve(render::AdaptersToJson(render::EnumerateAdapters())); }
+
+  // Self-test support (launched with --selftest): the app drives its own native commands and records a JSON report.
+  REACT_METHOD(GetLaunchArgs, L"launchArgs")
+  void GetLaunchArgs(rn::ReactPromise<std::string>&& p) noexcept { p.Resolve(winrt::to_string(winrt::hstring(GetCommandLineW()))); }
+
+  REACT_METHOD(WriteReport, L"writeReport")
+  void WriteReport(std::string json, rn::ReactPromise<std::string>&& p) noexcept {
+    char path[MAX_PATH];
+    GetTempPathA(MAX_PATH, path);
+    strcat_s(path, "anishape-m1-selftest.json");
+    FILE* f = nullptr;
+    if (fopen_s(&f, path, "wb") == 0 && f) { fwrite(json.data(), 1, json.size(), f); fclose(f); p.Resolve(path); }
+    else p.Reject(rn::ReactError{"IO_ERROR", "cannot write report"});
+  }
+
+  // Self-test only: minimise then restore this app's own top-level window (no input injection into other apps).
+  REACT_METHOD(TestMinimizeRestore, L"testMinimizeRestore")
+  void TestMinimizeRestore(rn::ReactPromise<std::string>&& p) noexcept {
+    if (!wcsstr(GetCommandLineW(), L"--selftest")) { p.Reject(rn::ReactError{"UNSUPPORTED", "self-test mode only"}); return; }
+    std::thread([p = std::move(p)]() mutable {
+      HWND w = FindWindowW(nullptr, L"Anishape");
+      DWORD pid = 0;
+      if (w) GetWindowThreadProcessId(w, &pid);
+      if (!w || pid != GetCurrentProcessId()) { p.Reject(rn::ReactError{"NO_WINDOW", "app window not found"}); return; }
+      ShowWindow(w, SW_MINIMIZE);
+      Sleep(900);
+      const bool wasIconic = IsIconic(w) != FALSE;
+      ShowWindow(w, SW_RESTORE);
+      Sleep(700);
+      p.Resolve(wasIconic ? "minimized-and-restored" : "not-minimized");
+    }).detach();
+  }
+
+  REACT_METHOD(Quit, L"quit")
+  void Quit() noexcept {
+    if (wcsstr(GetCommandLineW(), L"--selftest")) ExitProcess(0);  // only in self-test mode
+  }
+
+  REACT_METHOD(GetTelemetry, L"telemetry")
+  void GetTelemetry(std::string viewportId, rn::ReactPromise<std::string>&& p) noexcept {
+    auto h = FindHost(viewportId);
+    p.Resolve(h ? h->TelemetryJson() : std::string("{}"));
+  }
+
+  // Typed command channel. { "type": "camera.preset", "preset": "iso|front|top|right" }, "viewport.frame",
+  // "viewport.orthographic" {on}, "viewport.select" {id}, "debug.removeDevice".
+  REACT_METHOD(Command, L"command")
+  void Command(std::string viewportId, std::string json, rn::ReactPromise<std::string>&& p) noexcept {
+    auto h = FindHost(viewportId);
+    if (!h) { p.Reject(rn::ReactError{"NO_VIEWPORT", "viewport not mounted"}); return; }
+    winrt::Windows::Data::Json::JsonObject obj{nullptr};
+    if (!winrt::Windows::Data::Json::JsonObject::TryParse(winrt::to_hstring(json), obj)) {
+      p.Reject(rn::ReactError{"VALIDATION_ERROR", "command is not valid JSON"});
+      return;
+    }
+    const std::string type = winrt::to_string(obj.GetNamedString(L"type", L""));
+    if (type == "camera.preset") {
+      const std::string pr = winrt::to_string(obj.GetNamedString(L"preset", L"iso"));
+      h->Post([pr](Renderer& r) {
+        auto& c = r.Camera();
+        if (pr == "front") { c.yaw = -1.5707963f; c.pitch = 0.f; }
+        else if (pr == "right") { c.yaw = 0.f; c.pitch = 0.f; }
+        else if (pr == "top") { c.yaw = -1.5707963f; c.pitch = 1.5f; }
+        else { c.yaw = -0.8f; c.pitch = 0.5f; }
+      });
+    } else if (type == "viewport.frame") {
+      h->Post([](Renderer& r) { r.FrameAll(); });
+    } else if (type == "viewport.orthographic") {
+      const bool on = obj.GetNamedBoolean(L"on", false);
+      h->Post([on](Renderer& r) { r.Camera().orthographic = on; });
+    } else if (type == "viewport.select") {
+      const uint32_t id = (uint32_t)obj.GetNamedNumber(L"id", 0);
+      h->Post([id, h](Renderer& r) { r.Select(id); EmitSelection(h->Id(), id); });
+    } else if (type == "debug.removeDevice") {
+      h->Post([](Renderer& r) { r.DebugRemoveDevice(); });
+    } else if (type == "viewport.pickObject") {
+      // test hook: ray-cast through the projected centre of object `id` (must hit that object); `id` 0 = empty corner
+      const uint32_t id = (uint32_t)obj.GetNamedNumber(L"id", 0);
+      h->Post([id, h](Renderer& r) {
+        float px = 2, py = 2;
+        for (const auto& o : r.Scene()) if (o.id == id) r.Project(o.position, &px, &py);
+        const uint32_t hit = r.Pick(px, py);
+        r.Select(hit);
+        EmitSelection(h->Id(), hit);
+      });
+    } else {
+      p.Reject(rn::ReactError{"UNSUPPORTED", "unknown command type: " + type});
+      return;
+    }
+    p.Resolve("{\"ok\":true}");
+  }
+};
+
+// ---------------------------------------------------------------- Fabric component
+namespace {
+// RNW requires every custom view component to supply a props object (same pattern as generated codegen props).
+struct ViewportProps : winrt::implements<ViewportProps, rn::IComponentProps> {
+  ViewportProps(rn::ViewProps props, rn::IComponentProps const&) : ViewProps(props) {}
+  void SetProp(uint32_t, winrt::hstring, rn::IJSValueReader) noexcept {}  // no custom props yet; id travels in testID
+  const rn::ViewProps ViewProps;
+};
+
+ViewState* StateOf(rn::ComponentView const& view) {
+  auto ud = view.UserData();
+  return ud ? winrt::get_self<ViewState>(ud) : nullptr;  // ViewState is the only UserData we ever set
+}
+}  // namespace
+
+void RegisterViewportComponent(rn::IReactPackageBuilder const& packageBuilder) noexcept {
+  packageBuilder.as<rn::IReactPackageBuilderFabric>().AddViewComponent(L"AnishapeViewport", [](rn::IReactViewComponentBuilder const& builder) noexcept {
+    auto compBuilder = builder.as<rn::Composition::IReactCompositionViewComponentBuilder>();
+
+    builder.SetCreateProps([](rn::ViewProps props, rn::IComponentProps const& cloneFrom) noexcept { return winrt::make<ViewportProps>(props, cloneFrom); });
+
+    builder.SetUpdatePropsHandler([](rn::ComponentView const& view, rn::IComponentProps const& newProps, rn::IComponentProps const&) noexcept {
+      auto* st = StateOf(view);
+      if (!st || !newProps) return;
+      const std::string id = winrt::to_string(winrt::get_self<ViewportProps>(newProps)->ViewProps.TestId());
+      if (id.empty() || !st->host || st->host->Id() == id) return;
+      st->host->SetId(id);
+      std::lock_guard l(g_hostsMutex);
+      g_hosts[id] = st->host;
+    });
+
+    compBuilder.SetUpdateLayoutMetricsHandler(
+        [](rn::ComponentView const& view, rn::LayoutMetrics const& n, rn::LayoutMetrics const&) noexcept {
+          if (auto* st = StateOf(view); st && st->host) st->host->SetLayout(n.Frame.Width, n.Frame.Height, n.PointScaleFactor);
+        });
+
+    compBuilder.SetViewComponentViewInitializer([](rn::ComponentView const& view) noexcept {
+      auto st = winrt::make_self<ViewState>();
+      view.UserData(*st);
+      WireInput(view, st.get());
+      view.Destroying([st](auto const&, auto const&) {
+        if (st->host) {
+          std::lock_guard l(g_hostsMutex);
+          g_hosts.erase(st->host->Id());
+        }
+        if (st->host) st->host->Stop();
+        st->host = nullptr;
+      });
+    });
+
+    compBuilder.SetCreateVisualHandler([](rn::ComponentView const& view) noexcept {
+      auto compositor = view.as<rn::Composition::ComponentView>().Compositor();
+      auto visual = compositor.CreateSpriteVisual();
+      visual.Brush(compositor.CreateColorBrush(winrt::Windows::UI::Color{255, 5, 7, 12}));  // shown until the swap chain binds
+      auto* st = StateOf(view);
+      if (!st) return visual;
+      auto queue = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
+      st->host = std::make_shared<ViewportHost>(compositor, visual, queue);
+      st->host->Start();
+      return visual;
+    });
+  });
+}
+
+}  // namespace anishape::bridge

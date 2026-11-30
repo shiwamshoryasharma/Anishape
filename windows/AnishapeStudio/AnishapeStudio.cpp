@@ -7,6 +7,7 @@
 #include "AutolinkedNativeModules.g.h"
 
 #include "NativeModules.h"
+#include "ViewportComponent.h"
 
 // A PackageProvider containing any turbo modules you define within this app project
 struct CompReactPackageProvider
@@ -14,6 +15,7 @@ struct CompReactPackageProvider
  public: // IReactPackageProvider
   void CreatePackage(winrt::Microsoft::ReactNative::IReactPackageBuilder const &packageBuilder) noexcept {
     AddAttributedModules(packageBuilder, true);
+    anishape::bridge::RegisterViewportComponent(packageBuilder);
   }
 };
 
@@ -128,11 +130,12 @@ static int RunApp(HINSTANCE instance) {
   titleBar.ButtonForegroundColor(fg);
   titleBar.ButtonHoverBackgroundColor(hover);
   titleBar.ButtonHoverForegroundColor(winrt::Windows::UI::Color{255, 255, 255, 255});
-  StartEngine(appDirectory);
+  const bool lab = wcsstr(GetCommandLineW(), L"--viewport-lab") != nullptr;
+  if (!lab) StartEngine(appDirectory);
 
   // Get the ReactViewOptions so we can set the initial RN component to load
   auto viewOptions{reactNativeWin32App.ReactViewOptions()};
-  viewOptions.ComponentName(L"AnishapeStudio");
+  viewOptions.ComponentName(lab ? L"AnishapeViewportLab" : L"AnishapeStudio");
 
   // Start the app
   reactNativeWin32App.Start();

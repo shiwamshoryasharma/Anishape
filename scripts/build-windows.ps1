@@ -31,6 +31,7 @@ $sdk = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Direct
 if ($LASTEXITCODE) { throw 'msbuild failed' }
 
 Write-Host '== package'
+Get-Process AnishapeStudio, anishape-engine -ErrorAction SilentlyContinue | Stop-Process -Force  # running copies lock dist\
 $out = "dist/Anishape-win-x64"
 Remove-Item $out -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $out | Out-Null
