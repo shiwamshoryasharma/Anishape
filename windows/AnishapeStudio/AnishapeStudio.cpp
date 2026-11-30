@@ -65,7 +65,44 @@ _Use_decl_annotations_ int CALLBACK WinMain(HINSTANCE instance, HINSTANCE, PSTR 
   }
 }
 
+// Local crash diagnostics: writes the exception, faulting module+RVA and a symbolised stack (when PDBs are found via
+// ANISHAPE_SYMBOLS or next to the exe) to %TEMP%\anishape-crash.log. Nothing is sent anywhere.
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
+static LONG WINAPI CrashFilter(EXCEPTION_POINTERS *ep) {
+  wchar_t tmp[MAX_PATH];
+  GetTempPathW(MAX_PATH, tmp);
+  std::wstring path = std::wstring(tmp) + L"anishape-crash.log";
+  FILE *f = nullptr;
+  if (_wfopen_s(&f, path.c_str(), L"a") != 0 || !f) return EXCEPTION_CONTINUE_SEARCH;
+  fprintf(f, "exception 0x%08lX at %p\n", ep->ExceptionRecord->ExceptionCode, ep->ExceptionRecord->ExceptionAddress);
+  HANDLE proc = GetCurrentProcess();
+  wchar_t sym[MAX_PATH] = L"";
+  if (GetEnvironmentVariableW(L"ANISHAPE_SYMBOLS", sym, MAX_PATH) == 0) { GetModuleFileNameW(nullptr, sym, MAX_PATH); PathCchRemoveFileSpec(sym, MAX_PATH); }
+  SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME);
+  SymInitializeW(proc, sym, TRUE);
+  void *frames[48];
+  USHORT n = CaptureStackBackTrace(0, 48, frames, nullptr);
+  alignas(SYMBOL_INFO) char buf[sizeof(SYMBOL_INFO) + 256];
+  for (USHORT i = 0; i < n; ++i) {
+    DWORD64 addr = reinterpret_cast<DWORD64>(frames[i]), disp = 0;
+    auto *si = reinterpret_cast<SYMBOL_INFO *>(buf);
+    si->SizeOfStruct = sizeof(SYMBOL_INFO);
+    si->MaxNameLen = 255;
+    HMODULE mod = nullptr;
+    wchar_t modName[MAX_PATH] = L"?";
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(frames[i]), &mod);
+    if (mod) GetModuleFileNameW(mod, modName, MAX_PATH);
+    const wchar_t *base = wcsrchr(modName, L'\\');
+    if (SymFromAddr(proc, addr, &disp, si)) fprintf(f, "  #%u %ls+0x%llX  %s+0x%llX\n", i, base ? base + 1 : modName, addr - reinterpret_cast<DWORD64>(mod), si->Name, disp);
+    else fprintf(f, "  #%u %ls+0x%llX\n", i, base ? base + 1 : modName, addr - reinterpret_cast<DWORD64>(mod));
+  }
+  fclose(f);
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static int RunApp(HINSTANCE instance) {
+  SetUnhandledExceptionFilter(CrashFilter);
   InitWindowsAppRuntime();
   // Initialize WinRT
   winrt::init_apartment(winrt::apartment_type::single_threaded);

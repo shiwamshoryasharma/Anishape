@@ -5,8 +5,8 @@ Contract: `.idea/Anishape-Claude-Spec-01/CLAUDE.md` and files 01-07. Status valu
 | Milestone | Status | Summary |
 |---|---|---|
 | M0 Audit | **VERIFIED** (two owner decisions open) | clones, SHAs, builds/tests, licenses, toolchain: [audit.md](audit.md) |
-| M1 Native platform | **IN PROGRESS** (core gate passed, 4 acceptance items unverified) | RNW Fabric component + native D3D12 viewport working in the real app |
-| M2 Document | NOT STARTED | |
+| M1 Native platform | **VERIFIED with owner waiver** (2026-11-30) | RNW Fabric component + native D3D12 viewport; the unverified items below were waived by the owner to start M2 |
+| M2 Document | **IN PROGRESS** (acceptance tests pass; UI/keyboard paths unverified, see M2 section) | C++ document, versioned command API, undo/redo, save/open/recovery, native gizmos |
 | M3 CAD / mesh | NOT STARTED | |
 | M4 Robot | NOT STARTED | |
 | M5 Materials / exchange | NOT STARTED | |
@@ -14,7 +14,7 @@ Contract: `.idea/Anishape-Claude-Spec-01/CLAUDE.md` and files 01-07. Status valu
 | M7 Polish / performance | NOT STARTED | |
 | M8 Package / release | NOT STARTED | |
 
-M2 must not start until the M1 items below are closed or explicitly waived by the owner.
+M1's open items (real-input orbit/zoom, DPI other than 125 %, flyout capture, benchmarks) were **waived by the owner on 2026-11-30** to start M2; they remain unverified, not passed.
 
 ## M0 - Audit (VERIFIED)
 
@@ -82,16 +82,70 @@ Evidence of React Native overlays above the native viewport (buttons Menu/Iso/Fr
 
 Only these raw numbers exist, from the headless test (offscreen 960x540, 7 frames, includes CPU wait for the GPU): CPU frame 1.53 ms, GPU frame 0.020 ms, VRAM 16 MB used of a 5198 MB budget. They are smoke numbers for a 3-box scene, not benchmark results. No FPS, CPU %, 120 s / 3-repetition runs, p95 frame times or leak tests were performed.
 
+## M2 - Document (IN PROGRESS)
+
+### What exists
+
+| Piece | Files |
+|---|---|
+| Authoritative document: UUID nodes (box/cylinder/sphere/frame), parent hierarchy, local TRS in SI units, material; validation (finite numbers, unit quaternions, cycles, names) | `native/core/Document.{h,cpp}`, `native/core/Json.h` |
+| Versioned command API with `requestId`, `expectedRevision`, typed errors (`REVISION_CONFLICT`, `VALIDATION_ERROR`, `NOT_FOUND`, `HAS_DEPENDENTS`, `UNSUPPORTED`), diagnostics, events; reversible history; drag transactions (`history.begin/commit/rollback`); selection | `native/core/DocumentService.{h,cpp}`, [API.md](API.md) |
+| `.anishape` v1: ZIP container with manifest + document, strict reader, atomic verified save, autosave/recovery | `native/persistence/*`, [FORMATS.md](FORMATS.md) |
+| Native viewport integration: immutable snapshots -> renderer scene, selection owned by the document, native keyboard shortcuts (W/E/R/Q/X, Ctrl+Z/Y, Del, Esc, Ctrl+S), native gizmos (translate/rotate/scale, world/local, snapping) that commit ONE command per drag | `native/bridge/*`, `native/renderer/d3d12/Renderer.*` |
+| RN workbench lab: outliner, inspector, toolbar, recovery and delete/discard confirmations | `src/ViewportLab.tsx`, `src/native/engine.ts` |
+| Crash diagnostics (local log with symbolised stack) | `windows/AnishapeStudio/AnishapeStudio.cpp` -> `%TEMP%\anishape-crash.log` |
+
+### Actual test results (2026-11-30, same machine)
+
+| Suite | Result |
+|---|---|
+| `native/build/document_tests.exe` (headless) | **87 passed, 0 failed**: JSON strictness and bit-exact double round-trip (2000 random values), 5000 unique UUIDs, rpy math, stale-revision rejection, validation leaves the document untouched, cycle rejection, reparent keeps world transform, delete-with-dependents report + cascade + exact undo/redo (hash equality), 50-edit drag = 1 undo step, rollback, bounded history (limit 10 of 40), save/open exact round-trip, project still opens after being moved, **failed save leaves the previous file byte-identical and no temp file**, invalid document refused, 12 hostile-archive cases (truncation, bad CRC, `../`, absolute, backslash, `C:`, `a//b`, duplicate names, compressed entry, size limit, newer schema, wrong format id, zero scale, `1e999`, parent cycle, missing parent, non-unit quaternion, id mismatch), autosave never touches the user file, corrupt autosaves ignored, retention, document-to-render mapping |
+| `native/build/viewport_selftest.exe` (D3D12, real GPU) | **44 passed, 0 failed** (29 from M1 + 15 new: cylinder/sphere/frame/rotated rendering, rotation-aware picking, gizmo draw, no drag from empty space, translate/scale/rotate drags with exact numeric results, world vs local space, snapping, cancel restores, one commit per drag) |
+| `tools/test-viewport-selftest.ps1` (the real RNW app) | **41 passed, 0 failed**, ~17 s, 229 MB peak working set; passed 5 consecutive runs plus the final one. **One earlier run (the first after a rebuild) stopped reporting after its first check and was killed by the harness; not reproduced in 6 following runs, cause not found** |
+
+Evidence: `docs/evidence/m2-native-gizmo.png` (translate gizmo over the selected box, rendered by the native renderer).
+
+The in-app suite covers end to end: JS command -> C++ document -> immutable snapshot -> D3D12 scene; picking through the viewport selects in the document; gizmo drags (translate +0.5 m, rotate 90 degrees, scale 1.5x) arrive as one document command and one undo step; undo/redo restore exact values; stale revision rejected; dependents refused/cascade/undo; save, new, open round-trip with exact node data; missing file error keeps the open document; autosave listed, user file untouched, restore marks dirty, discard; device loss recovered with the document scene intact.
+
+### Acceptance (spec 06: round-trip and stale-command tests, delete dependencies, crash-safe save)
+
+| Requirement | State |
+|---|---|
+| Commands, revisions, entity IDs, selection | VERIFIED (native + in-app) |
+| Undo/redo | VERIFIED (history, drag transactions, bounded memory) |
+| Save / open | VERIFIED (exact round-trip, relocation, atomic replace) |
+| Stale-command tests | VERIFIED |
+| Delete dependencies | VERIFIED |
+| Crash-safe save | VERIFIED for write failure/locked destination and verify-before-replace. **Not tested:** power loss / process kill mid-write (the design never modifies the target until a verified temp file exists, but no kill test was run) |
+| Recovery | VERIFIED for autosave listing/restore/discard and corrupt-file handling. **Not tested:** automatic offer at start-up after a real crash (the banner exists; recovery was exercised through the API) |
+
+### Not verified in M2 (be explicit)
+
+- Real pointer routing to gizmos (press on a handle, drag, release) and the native keyboard shortcuts: the gizmo logic and the commit path are tested through the same renderer/document functions, but no synthetic or manual mouse/keyboard session was run (foreground-focus constraint, see M1).
+- The workbench UI controls (toolbar buttons, numeric fields, confirmations) type-check and render, but were not clicked; the equivalent commands are what the self-test exercises.
+- Native Open/Save dialogs (`IFileDialog`) were not opened; the self-test uses explicit paths.
+- Large documents: picking is O(n) over bounds, the snapshot copies the whole document per commit; no scale test beyond a handful of nodes.
+- Gizmo lines are 1 px wide and small; usable but not polished (M7).
+- Document persistence stores primitives and hierarchy only. Meshes, assets, materials beyond colour/roughness/metallic, robot joints and CAD features arrive with M3-M5.
+
+### Findings
+
+- Selection is deliberately **not** part of undo history; it is document-service state with its own event.
+- A failing command restores the whole document (copy-on-execute), so partial edits cannot leak.
+- `ReplaceFileW` fails cleanly against an exclusively locked destination; the temp file is removed.
+- RNW sends `Origin: http://127.0.0.1:...`-style headers to its own WebSocket (legacy engine only); unrelated to the C++ path.
+- ZIP: only stored entries are written and read, so malicious compression ratios cannot occur; interoperability with other tools that expect deflate is untested.
+
 ## Backlog from the owner's reports
 
-Tracked in [audit.md](audit.md) section 2 (import collision, DAE rendering, URDF to USD with textures, gizmos). They are scheduled into M2-M5 for the C++ engine, not patched in the Rust prototype. If you want the prototype patched sooner, say so and I will treat that as a separate task.
+Tracked in [audit.md](audit.md) section 2. Status after M2: **gizmos - done in the C++ viewport** (translate/rotate/scale, world/local, snapping, one undo step per drag; the legacy prototype still has none). **Import placement/collision** - the document already has transactional, revisioned commands, but importers arrive in M3/M4 (staged document merged in one transaction, collision geometry as separate shapes). **DAE rendering** - M3 mesh import/M5 materials. **URDF to USD with textures** - M5. None of these are patched in the Rust prototype. If you want the prototype patched sooner, say so and I will treat that as a separate task.
 
 ## Architectural decisions
 
-[adr/](adr/) - 0001 RNW pin and build path; 0002 composition presentation; 0003 legacy Rust engine; 0004 reference repos and licensing; 0005 shader compilation; 0006 build system.
+[adr/](adr/) - 0001 RNW pin and build path; 0002 composition presentation; 0003 legacy Rust engine; 0004 reference repos and licensing; 0005 shader compilation; 0006 build system; 0007 document core.
 
 ## Remaining work (next)
 
-1. Close the unverified M1 items (real-input pass, DPI, flyout capture) or get a waiver.
-2. M2: C++ document (UUID entities, revisioned command bus, undo/redo, save/open/recovery), gizmos, import as one transaction. The `Renderer` scene (3 hard-coded boxes) must be replaced by snapshots from the document.
-3. Decide the dependency manager (vcpkg is not installed) before M3 (OCCT).
+1. Close the M2 unverified items: a manual or harness-owned-desktop pass for real mouse/keyboard on gizmos and shortcuts, native file dialogs, start-up recovery offer after a forced kill, a mid-write kill test.
+2. Find the cause of the single stalled in-app self-test run.
+3. Decide the dependency manager (vcpkg is not installed) before M3 (OCCT); then M3: mesh import (STL/OBJ/glTF/DAE with materials) as staged transactions, native OCCT sketch/extrude.

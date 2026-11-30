@@ -1,0 +1,155 @@
+#include "Project.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <fstream>
+#include <random>
+
+#include "Archive.h"
+
+namespace fs = std::filesystem;
+
+namespace anishape::persist {
+
+using core::Document;
+using core::Json;
+
+static std::vector<uint8_t> Bytes(const std::string& s) { return std::vector<uint8_t>(s.begin(), s.end()); }
+
+std::vector<uint8_t> SerializeProject(const Document& doc) {
+  Json manifest = Json::MakeObject();
+  manifest.Set("format", "anishape").Set("schemaVersion", kSchemaVersion).Set("appVersion", "0.1.0-alpha.1");
+  manifest.Set("projectId", doc.meta.projectId).Set("name", doc.meta.name).Set("document", "document.json").Set("assets", Json::MakeArray());
+  manifest.Set("units", Json::MakeObject().Set("length", "m").Set("angle", "rad").Set("mass", "kg").Set("up", "Z").Set("handedness", "right"));
+  return WriteZip({{"manifest.json", Bytes(manifest.Dump())}, {"document.json", Bytes(doc.ToJson().Dump())}});
+}
+
+bool OpenProjectBytes(const std::vector<uint8_t>& bytes, Document* out, std::string* err) {
+  auto fail = [&](const std::string& m) { if (err) *err = m; return false; };
+  std::vector<ArchiveEntry> entries;
+  if (!ReadZip(bytes.data(), bytes.size(), &entries, err)) return false;
+  const ArchiveEntry *man = nullptr, *docE = nullptr;
+  for (auto& e : entries) {
+    if (e.name == "manifest.json") man = &e;
+    if (e.name == "document.json") docE = &e;
+  }
+  if (!man || !docE) return fail("not an Anishape project (manifest.json / document.json missing)");
+  std::string perr;
+  Json m = Json::Parse(std::string_view((const char*)man->data.data(), man->data.size()), &perr);
+  if (!perr.empty() || !m.IsObject()) return fail("manifest.json is invalid: " + perr);
+  if (m["format"].AsString() != "anishape") return fail("manifest.format is not 'anishape'");
+  if (!m["schemaVersion"].IsNumber()) return fail("manifest.schemaVersion missing");
+  const int ver = (int)m["schemaVersion"].AsNumber();
+  if (ver > kSchemaVersion) return fail("this project uses schema version " + std::to_string(ver) + " (newer than supported " + std::to_string(kSchemaVersion) + "); update Anishape to open it");
+  if (ver < 1) return fail("unsupported schema version " + std::to_string(ver));
+  Json d = Json::Parse(std::string_view((const char*)docE->data.data(), docE->data.size()), &perr);
+  if (!perr.empty()) return fail("document.json is invalid: " + perr);
+  Document doc;
+  if (!Document::FromJson(d, &doc, &perr)) return fail("document.json: " + perr);
+  if (m["projectId"].AsString() != doc.meta.projectId) return fail("manifest.projectId does not match the document");
+  *out = std::move(doc);
+  return true;
+}
+
+static bool ReadFileBytes(const fs::path& p, std::vector<uint8_t>* out, std::string* err) {
+  std::error_code ec;
+  auto size = fs::file_size(p, ec);
+  if (ec) { if (err) *err = "cannot read " + p.string() + ": " + ec.message(); return false; }
+  if (size > (1024ull << 20)) { if (err) *err = "project file is larger than 1 GiB"; return false; }
+  std::ifstream f(p, std::ios::binary);
+  if (!f) { if (err) *err = "cannot open " + p.string(); return false; }
+  out->resize((size_t)size);
+  f.read((char*)out->data(), (std::streamsize)size);
+  if (!f) { if (err) *err = "short read from " + p.string(); return false; }
+  return true;
+}
+
+bool OpenProject(const fs::path& path, Document* doc, std::string* err) {
+  std::vector<uint8_t> b;
+  return ReadFileBytes(path, &b, err) && OpenProjectBytes(b, doc, err);
+}
+
+static bool WriteDurable(const fs::path& p, const std::vector<uint8_t>& b, std::string* err) {
+  HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+  if (h == INVALID_HANDLE_VALUE) { if (err) *err = "cannot create temp file (error " + std::to_string(GetLastError()) + ")"; return false; }
+  bool ok = true;
+  size_t off = 0;
+  while (ok && off < b.size()) {
+    DWORD n = 0, chunk = (DWORD)std::min<size_t>(b.size() - off, 1u << 24);
+    ok = WriteFile(h, b.data() + off, chunk, &n, nullptr) && n == chunk;
+    off += n;
+  }
+  ok = ok && FlushFileBuffers(h);
+  const DWORD le = GetLastError();
+  CloseHandle(h);
+  if (!ok && err) *err = "write failed (error " + std::to_string(le) + ")";
+  return ok;
+}
+
+bool SaveProject(const fs::path& path, const Document& doc, std::string* err) {
+  std::string verr;
+  if (!doc.Validate(&verr)) { if (err) *err = "refusing to save an invalid document: " + verr; return false; }
+  const auto bytes = SerializeProject(doc);
+  std::error_code ec;
+  const fs::path dir = path.has_parent_path() ? path.parent_path() : fs::path(".");
+  fs::create_directories(dir, ec);
+  std::mt19937_64 rng{std::random_device{}()};
+  const fs::path tmp = dir / (path.filename().string() + ".tmp-" + std::to_string(rng() % 1000000007ull));
+  if (!WriteDurable(tmp, bytes, err)) { fs::remove(tmp, ec); return false; }
+  Document back;
+  if (!OpenProject(tmp, &back, &verr) || back.Hash() != doc.Hash()) {  // verify before replacing anything
+    if (err) *err = "verification of the temporary file failed: " + (verr.empty() ? std::string("content mismatch") : verr);
+    fs::remove(tmp, ec);
+    return false;
+  }
+  BOOL ok;
+  if (fs::exists(path, ec)) ok = ReplaceFileW(path.c_str(), tmp.c_str(), nullptr, REPLACEFILE_WRITE_THROUGH, nullptr, nullptr);
+  else ok = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH);
+  if (!ok) {
+    if (err) *err = "could not replace " + path.string() + " (error " + std::to_string(GetLastError()) + "); the previous file is unchanged";
+    fs::remove(tmp, ec);
+    return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------- autosave / recovery
+fs::path DefaultRecoveryDir() {
+  wchar_t buf[MAX_PATH];
+  DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+  fs::path base = n ? fs::path(buf) : fs::temp_directory_path();
+  return base / "Anishape" / "recovery";
+}
+
+bool Autosave(const Document& doc, const fs::path& dir, std::string* err) {
+  return SaveProject(dir / (doc.meta.projectId + ".autosave.anishape"), doc, err);
+}
+
+std::vector<RecoveryItem> ListRecovery(const fs::path& dir) {
+  std::vector<RecoveryItem> out;
+  std::error_code ec;
+  for (auto& e : fs::directory_iterator(dir, ec)) {
+    const std::string n = e.path().filename().string();
+    if (n.size() < 18 || n.substr(n.size() - 18) != ".autosave.anishape") continue;
+    Document d;
+    std::string err;
+    if (!OpenProject(e.path(), &d, &err)) continue;  // corrupt autosaves are ignored, never offered
+    RecoveryItem r;
+    r.file = e.path();
+    r.projectId = d.meta.projectId;
+    r.name = d.meta.name;
+    r.modifiedFileTime = (uint64_t)fs::last_write_time(e.path(), ec).time_since_epoch().count();
+    out.push_back(std::move(r));
+  }
+  std::sort(out.begin(), out.end(), [](auto& a, auto& b) { return a.modifiedFileTime > b.modifiedFileTime; });
+  return out;
+}
+
+void PruneRecovery(const fs::path& dir, size_t keep) {
+  auto items = ListRecovery(dir);
+  std::error_code ec;
+  for (size_t i = keep; i < items.size(); ++i) fs::remove(items[i].file, ec);
+}
+
+}  // namespace anishape::persist

@@ -1,0 +1,444 @@
+#include "DocumentService.h"
+
+#include <algorithm>
+#include <cmath>
+#include <set>
+
+namespace anishape::core {
+
+struct DocumentService::Ctx {
+  std::vector<Edit> edits;
+  std::vector<std::string> changed;
+  std::optional<Meta> metaBefore, metaAfter;
+  std::vector<Event> events;
+  bool mutated = false;
+  bool historyOp = false;  // undo/redo/begin/commit/rollback manage history themselves
+  std::string label;
+  Json result;
+  std::vector<Diagnostic> diags;
+  std::string errCode, errMsg;
+  Json errDetails;
+};
+
+// ---------------------------------------------------------------- request / response JSON
+bool Request::FromJson(const Json& j, Request* out, std::string* err) {
+  if (!j.IsObject()) { if (err) *err = "request must be a JSON object"; return false; }
+  if (!j["type"].IsString() || j["type"].AsString().empty()) { if (err) *err = "request.type is required"; return false; }
+  out->requestId = j["requestId"].AsString();
+  out->projectId = j["projectId"].AsString();
+  out->expectedRevision = j["expectedRevision"].IsNumber() ? (int64_t)j["expectedRevision"].AsNumber() : -1;
+  out->type = j["type"].AsString();
+  out->payload = j["payload"];
+  return true;
+}
+
+Json Response::ToJson() const {
+  Json o = Json::MakeObject();
+  o.Set("apiVersion", 1).Set("requestId", requestId).Set("ok", ok).Set("revision", (uint64_t)revision);
+  Json ids = Json::MakeArray();
+  for (auto& s : changedIds) ids.Push(s);
+  o.Set("changedIds", std::move(ids));
+  Json dg = Json::MakeArray();
+  for (auto& d : diagnostics) dg.Push(Json::MakeObject().Set("severity", d.severity).Set("message", d.message).Set("entity", d.entity));
+  o.Set("diagnostics", std::move(dg));
+  if (!ok) o.Set("error", Json::MakeObject().Set("code", errorCode).Set("message", errorMessage).Set("details", details));
+  if (!result.IsNull()) o.Set("result", result);
+  return o;
+}
+
+// ---------------------------------------------------------------- construction / queries
+DocumentService::DocumentService() {
+  doc_.meta.projectId = NewUuid();
+  savedHash_ = doc_.Hash();
+  Publish();
+}
+DocumentService::DocumentService(Document initial) : doc_(std::move(initial)) {
+  if (!IsUuid(doc_.meta.projectId)) doc_.meta.projectId = NewUuid();
+  savedHash_ = doc_.Hash();
+  Publish();
+}
+
+void DocumentService::Publish() { snapshot_ = std::make_shared<const Document>(doc_); }
+
+std::shared_ptr<const Document> DocumentService::Snapshot() const { std::lock_guard l(mu_); return snapshot_; }
+uint64_t DocumentService::Revision() const { std::lock_guard l(mu_); return revision_; }
+std::vector<std::string> DocumentService::Selection() const { std::lock_guard l(mu_); return selection_; }
+bool DocumentService::Dirty() const { std::lock_guard l(mu_); return doc_.Hash() != savedHash_; }
+void DocumentService::MarkSaved() { std::lock_guard l(mu_); savedHash_ = doc_.Hash(); }
+void DocumentService::MarkSavedHash(uint64_t hash) { std::lock_guard l(mu_); savedHash_ = hash; }
+size_t DocumentService::UndoDepth() const { std::lock_guard l(mu_); return undo_.size(); }
+size_t DocumentService::RedoDepth() const { std::lock_guard l(mu_); return redo_.size(); }
+bool DocumentService::InTransaction() const { std::lock_guard l(mu_); return open_.has_value(); }
+
+void DocumentService::Load(Document d, bool markSaved) {
+  std::vector<Event> ev;
+  {
+    std::lock_guard l(mu_);
+    doc_ = std::move(d);
+    if (!IsUuid(doc_.meta.projectId)) doc_.meta.projectId = NewUuid();
+    undo_.clear();
+    redo_.clear();
+    open_.reset();
+    selection_.clear();
+    ++revision_;
+    if (markSaved) savedHash_ = doc_.Hash();
+    Publish();
+    ev.push_back({"document.changed", Json::MakeObject().Set("revision", (uint64_t)revision_).Set("reset", true)});
+    ev.push_back({"selection.changed", Json::MakeObject().Set("ids", Json::MakeArray())});
+  }
+  if (onEvent) for (auto& e : ev) onEvent(e);
+}
+
+Response DocumentService::Fail(const Request& r, const char* code, std::string msg, Json details) const {
+  Response o;
+  o.ok = false;
+  o.requestId = r.requestId;
+  o.revision = revision_;
+  o.errorCode = code;
+  o.errorMessage = std::move(msg);
+  o.details = std::move(details);
+  return o;
+}
+
+// ---------------------------------------------------------------- history
+void DocumentService::Apply(const Entry& e, bool forward, std::vector<std::string>* changed) {
+  auto place = [&](const Node& n, int index) {
+    int idx = std::clamp(index, 0, (int)doc_.nodes.size());
+    doc_.nodes.insert(doc_.nodes.begin() + idx, n);
+  };
+  auto step = [&](const Edit& ed, bool fwd) {
+    const auto& from = fwd ? ed.before : ed.after;
+    const auto& to = fwd ? ed.after : ed.before;
+    const int toIndex = fwd ? ed.indexAfter : ed.indexBefore;
+    changed->push_back(ed.id);
+    int cur = doc_.IndexOf(ed.id);
+    if (from && to) { if (cur >= 0) doc_.nodes[cur] = *to; else place(*to, toIndex); }
+    else if (from && !to) { if (cur >= 0) doc_.nodes.erase(doc_.nodes.begin() + cur); }
+    else if (!from && to) { if (cur < 0) place(*to, toIndex); else doc_.nodes[cur] = *to; }
+  };
+  if (forward) for (const auto& ed : e.edits) step(ed, true);
+  else for (auto it = e.edits.rbegin(); it != e.edits.rend(); ++it) step(*it, false);
+  if (e.metaBefore && e.metaAfter) doc_.meta = forward ? *e.metaAfter : *e.metaBefore;
+}
+
+void DocumentService::TrimHistory() {
+  size_t bytes = 0;
+  for (auto& e : undo_) bytes += e.Bytes();
+  while (!undo_.empty() && (undo_.size() > maxUndoEntries || bytes > maxUndoBytes)) {
+    bytes -= undo_.front().Bytes();
+    undo_.pop_front();
+    ++evicted_;
+  }
+}
+
+void DocumentService::PushHistory(Entry e) {
+  if (e.edits.empty() && !e.metaAfter) return;
+  undo_.push_back(std::move(e));
+  redo_.clear();
+  TrimHistory();
+}
+
+// ---------------------------------------------------------------- command parsing helpers
+namespace {
+
+bool ReadV3(const Json& j, Vec3* v) {
+  if (!j.IsArray() || j.AsArray().size() != 3) return false;
+  for (auto& e : j.AsArray()) if (!e.IsNumber() || !std::isfinite(e.AsNumber())) return false;
+  *v = {j.AsArray()[0].AsNumber(), j.AsArray()[1].AsNumber(), j.AsArray()[2].AsNumber()};
+  return true;
+}
+bool ReadQuat(const Json& j, Quat* q) {
+  if (!j.IsArray() || j.AsArray().size() != 4) return false;
+  for (auto& e : j.AsArray()) if (!e.IsNumber() || !std::isfinite(e.AsNumber())) return false;
+  Quat raw{j.AsArray()[0].AsNumber(), j.AsArray()[1].AsNumber(), j.AsArray()[2].AsNumber(), j.AsArray()[3].AsNumber()};
+  double n2 = raw.x * raw.x + raw.y * raw.y + raw.z * raw.z + raw.w * raw.w;
+  if (n2 < 1e-12) return false;
+  *q = Normalized(raw);
+  return true;
+}
+bool IsMutating(const std::string& t) {
+  return t == "scene.node.create" || t == "scene.node.transform" || t == "scene.node.rename" || t == "scene.node.material" || t == "scene.node.reparent" ||
+         t == "scene.node.delete" || t == "project.rename";
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------- execution
+Response DocumentService::ExecuteJson(const std::string& json) {
+  std::string err;
+  Json j = Json::Parse(json, &err);
+  Request r;
+  if (!err.empty() || !Request::FromJson(j, &r, &err)) {
+    std::lock_guard l(mu_);
+    Request bad;
+    return Fail(bad, "VALIDATION_ERROR", err.empty() ? "malformed request" : err);
+  }
+  return Execute(r);
+}
+
+Response DocumentService::Execute(const Request& r) {
+  Response out;
+  std::vector<Event> events;
+  {
+    std::lock_guard l(mu_);
+    out.requestId = r.requestId;
+    if (!r.projectId.empty() && r.projectId != doc_.meta.projectId) return Fail(r, "VALIDATION_ERROR", "projectId does not match the open project");
+    if (IsMutating(r.type)) {
+      if (r.expectedRevision < 0) return Fail(r, "VALIDATION_ERROR", "expectedRevision is required for " + r.type);
+      if ((uint64_t)r.expectedRevision != revision_)
+        return Fail(r, "REVISION_CONFLICT", "document is at revision " + std::to_string(revision_) + ", request expected " + std::to_string(r.expectedRevision),
+                    Json::MakeObject().Set("currentRevision", (uint64_t)revision_).Set("expectedRevision", (int64_t)r.expectedRevision));
+    }
+    const Document before = doc_;  // restore point: a failed command never leaves partial edits
+    const auto selBefore = selection_;
+    Ctx c;
+    const bool ok = Dispatch(r, c, out);
+    if (!ok) {
+      doc_ = before;
+      selection_ = selBefore;
+      Response f = Fail(r, c.errCode.empty() ? "VALIDATION_ERROR" : c.errCode.c_str(), c.errMsg, c.errDetails);
+      return f;
+    }
+    if (c.mutated) {
+      if (!c.historyOp) {
+        Entry e{c.label, std::move(c.edits), c.metaBefore, c.metaAfter};
+        if (open_) {  // inside an explicit transaction: accumulate, commit later as one undo step
+          for (auto& ed : e.edits) open_->edits.push_back(std::move(ed));
+          if (e.metaAfter) { if (!open_->metaBefore) open_->metaBefore = e.metaBefore; open_->metaAfter = e.metaAfter; }
+        } else {
+          PushHistory(std::move(e));
+        }
+      }
+      ++revision_;
+      Publish();
+      Json ids = Json::MakeArray();
+      for (auto& s : c.changed) ids.Push(s);
+      events.push_back({"document.changed", Json::MakeObject().Set("revision", (uint64_t)revision_).Set("changedIds", std::move(ids))});
+    }
+    if (selection_ != selBefore) {
+      Json ids = Json::MakeArray();
+      for (auto& s : selection_) ids.Push(s);
+      events.push_back({"selection.changed", Json::MakeObject().Set("ids", std::move(ids))});
+    }
+    out.ok = true;
+    out.revision = revision_;
+    out.changedIds = c.changed;
+    out.diagnostics = c.diags;
+    out.result = c.result;
+  }
+  if (onEvent) for (auto& e : events) onEvent(e);
+  return out;
+}
+
+bool DocumentService::Dispatch(const Request& r, Ctx& c, Response&) {
+  const std::string& t = r.type;
+  const Json& p = r.payload;
+  auto err = [&](const char* code, std::string m, Json d = {}) { c.errCode = code; c.errMsg = std::move(m); c.errDetails = std::move(d); return false; };
+  auto needNode = [&](const std::string& id, Node** n) {
+    int i = doc_.IndexOf(id);
+    if (i < 0) return err("NOT_FOUND", "no node with id " + id);
+    *n = &doc_.nodes[i];
+    return true;
+  };
+  auto recordUpdate = [&](const Node& old, const Node& neu, int idx) {
+    Edit e;
+    e.id = old.id;
+    e.before = old;
+    e.after = neu;
+    e.indexBefore = e.indexAfter = idx;
+    c.edits.push_back(std::move(e));
+    c.changed.push_back(old.id);
+    c.mutated = true;
+  };
+
+  // ---- read-only
+  if (t == "document.get") {
+    Json d = doc_.ToJson();
+    d.Set("revision", (uint64_t)revision_).Set("dirty", doc_.Hash() != savedHash_).Set("undoDepth", (uint64_t)undo_.size()).Set("redoDepth", (uint64_t)redo_.size());
+    Json sel = Json::MakeArray();
+    for (auto& s : selection_) sel.Push(s);
+    d.Set("selection", std::move(sel));
+    c.result = std::move(d);
+    return true;
+  }
+  if (t == "scene.select") {
+    std::vector<std::string> ids;
+    for (auto& e : p["ids"].AsArray()) {
+      if (!e.IsString() || !doc_.Find(e.AsString())) return err("NOT_FOUND", "cannot select unknown id " + e.AsString());
+      if (std::find(ids.begin(), ids.end(), e.AsString()) == ids.end()) ids.push_back(e.AsString());
+    }
+    selection_ = std::move(ids);
+    return true;
+  }
+
+  // ---- history
+  if (t == "history.begin") {
+    if (open_) return err("VALIDATION_ERROR", "a transaction is already open");
+    open_ = Entry{p["label"].IsString() ? p["label"].AsString() : "transaction", {}, std::nullopt, std::nullopt};
+    return true;
+  }
+  if (t == "history.commit") {
+    if (!open_) return err("VALIDATION_ERROR", "no open transaction");
+    Entry e = std::move(*open_);
+    open_.reset();
+    PushHistory(std::move(e));
+    return true;
+  }
+  if (t == "history.rollback") {
+    if (!open_) return err("VALIDATION_ERROR", "no open transaction");
+    Entry e = std::move(*open_);
+    open_.reset();
+    Apply(e, false, &c.changed);
+    c.mutated = !e.edits.empty();
+    c.historyOp = true;
+    return true;
+  }
+  if (t == "history.undo" || t == "history.redo") {
+    if (open_) return err("VALIDATION_ERROR", "finish the open transaction before undo/redo");
+    const bool undo = t == "history.undo";
+    auto& from = undo ? undo_ : redo_;
+    auto& to = undo ? redo_ : undo_;
+    if (from.empty()) return err("VALIDATION_ERROR", undo ? "nothing to undo" : "nothing to redo");
+    Entry e = std::move(from.back());
+    from.pop_back();
+    Apply(e, !undo, &c.changed);
+    c.result = Json::MakeObject().Set("label", e.label);
+    to.push_back(std::move(e));
+    c.mutated = true;
+    c.historyOp = true;
+    // drop selection entries that no longer exist
+    selection_.erase(std::remove_if(selection_.begin(), selection_.end(), [&](const std::string& s) { return !doc_.Find(s); }), selection_.end());
+    return true;
+  }
+
+  // ---- project
+  if (t == "project.rename") {
+    std::string name = p["name"].AsString();
+    if (name.empty() || name.size() > 256) return err("VALIDATION_ERROR", "project name must be 1-256 characters");
+    c.metaBefore = doc_.meta;
+    doc_.meta.name = name;
+    c.metaAfter = doc_.meta;
+    c.label = "Rename project";
+    c.mutated = true;
+    return true;
+  }
+
+  // ---- scene
+  if (t == "scene.node.create") {
+    Node n;
+    if (!KindFromName(p["kind"].AsString(), &n.kind)) return err("VALIDATION_ERROR", "kind must be box|cylinder|sphere|frame");
+    n.id = p.Has("id") ? p["id"].AsString() : NewUuid();
+    if (!IsUuid(n.id) || doc_.Find(n.id)) return err("VALIDATION_ERROR", "id must be an unused UUID");
+    n.name = p["name"].IsString() && !p["name"].AsString().empty() ? p["name"].AsString() : doc_.UniqueName(n.kind == Kind::Box ? "Box" : n.kind == Kind::Cylinder ? "Cylinder" : n.kind == Kind::Sphere ? "Sphere" : "Frame");
+    if (n.name.size() > 128) return err("VALIDATION_ERROR", "name longer than 128 characters");
+    if (p["parentId"].IsString() && !p["parentId"].AsString().empty()) {
+      if (!doc_.Find(p["parentId"].AsString())) return err("NOT_FOUND", "parent not found");
+      n.parent = p["parentId"].AsString();
+    }
+    if (p.Has("translation") && !ReadV3(p["translation"], &n.translation)) return err("VALIDATION_ERROR", "translation must be 3 finite numbers");
+    if (p.Has("rotation") && !ReadQuat(p["rotation"], &n.rotation)) return err("VALIDATION_ERROR", "rotation must be a non-zero quaternion [x,y,z,w]");
+    if (p.Has("scale")) { if (!ReadV3(p["scale"], &n.scale) || n.scale.x < 1e-6 || n.scale.y < 1e-6 || n.scale.z < 1e-6) return err("VALIDATION_ERROR", "scale must be 3 positive numbers"); }
+    if (p.Has("color") && !ReadV3(p["color"], &n.color)) return err("VALIDATION_ERROR", "color must be 3 numbers in 0..1");
+    Edit e;
+    e.id = n.id;
+    e.after = n;
+    e.indexAfter = (int)doc_.nodes.size();
+    doc_.nodes.push_back(n);
+    std::string verr;
+    if (!doc_.Validate(&verr)) return err("VALIDATION_ERROR", verr);
+    c.edits.push_back(std::move(e));
+    c.changed.push_back(n.id);
+    c.label = "Create " + n.name;
+    c.result = Json::MakeObject().Set("id", n.id).Set("name", n.name);
+    c.mutated = true;
+    selection_ = {n.id};
+    return true;
+  }
+  if (t == "scene.node.transform" || t == "scene.node.rename" || t == "scene.node.material") {
+    Node* n = nullptr;
+    if (!needNode(p["id"].AsString(), &n)) return false;
+    const Node old = *n;
+    const int idx = doc_.IndexOf(old.id);
+    if (t == "scene.node.transform") {
+      if (p.Has("translation") && !ReadV3(p["translation"], &n->translation)) return err("VALIDATION_ERROR", "translation must be 3 finite numbers");
+      if (p.Has("rotation") && !ReadQuat(p["rotation"], &n->rotation)) return err("VALIDATION_ERROR", "rotation must be a non-zero quaternion [x,y,z,w]");
+      if (p.Has("rpy")) {
+        Vec3 v;
+        if (!ReadV3(p["rpy"], &v)) return err("VALIDATION_ERROR", "rpy must be 3 finite numbers (radians)");
+        n->rotation = FromRpy(v.x, v.y, v.z);
+      }
+      if (p.Has("scale")) { if (!ReadV3(p["scale"], &n->scale) || n->scale.x < 1e-6 || n->scale.y < 1e-6 || n->scale.z < 1e-6) return err("VALIDATION_ERROR", "scale must be 3 positive numbers"); }
+      c.label = "Transform " + n->name;
+    } else if (t == "scene.node.rename") {
+      std::string name = p["name"].AsString();
+      if (name.empty() || name.size() > 128) return err("VALIDATION_ERROR", "name must be 1-128 characters");
+      n->name = name;
+      c.label = "Rename " + old.name;
+    } else {
+      if (p.Has("color") && !ReadV3(p["color"], &n->color)) return err("VALIDATION_ERROR", "color must be 3 numbers in 0..1");
+      if (p.Has("roughness")) n->roughness = p["roughness"].AsNumber(-1);
+      if (p.Has("metallic")) n->metallic = p["metallic"].AsNumber(-1);
+      c.label = "Material " + n->name;
+    }
+    std::string verr;
+    Node neu = *n;
+    if (!doc_.Validate(&verr)) return err("VALIDATION_ERROR", verr);
+    if (neu == old) return true;  // no-op: no revision bump, no history entry
+    recordUpdate(old, neu, idx);
+    return true;
+  }
+  if (t == "scene.node.reparent") {
+    Node* n = nullptr;
+    if (!needNode(p["id"].AsString(), &n)) return false;
+    const Node old = *n;
+    const int idx = doc_.IndexOf(old.id);
+    std::string newParent = p["parentId"].IsString() ? p["parentId"].AsString() : "";
+    if (!newParent.empty()) {
+      if (!doc_.Find(newParent)) return err("NOT_FOUND", "parent not found");
+      if (doc_.IsDescendant(newParent, old.id)) return err("VALIDATION_ERROR", "reparenting would create a cycle", Json::MakeObject().Set("id", old.id).Set("parentId", newParent));
+    }
+    if (newParent == old.parent) return true;
+    const bool keepWorld = p["keepWorld"].IsBool() ? p["keepWorld"].AsBool() : true;
+    Transform world = doc_.WorldOf(old.id);
+    n->parent = newParent;
+    if (keepWorld) {
+      Transform pw = newParent.empty() ? Transform{{0, 0, 0}, {0, 0, 0, 1}} : doc_.WorldOf(newParent);
+      Transform local = Compose(Inverse(pw), world);
+      n->translation = local.t;
+      n->rotation = local.q;
+    }
+    Node neu = *n;
+    c.label = "Reparent " + neu.name;
+    recordUpdate(old, neu, idx);
+    return true;
+  }
+  if (t == "scene.node.delete") {
+    const std::string id = p["id"].AsString();
+    Node* n = nullptr;
+    if (!needNode(id, &n)) return false;
+    auto sub = doc_.SubtreeOf(id);
+    if (sub.size() > 1 && !p["cascade"].AsBool()) {
+      Json ids = Json::MakeArray();
+      for (size_t i = 1; i < sub.size(); ++i) ids.Push(sub[i]);
+      return err("HAS_DEPENDENTS", "node has " + std::to_string(sub.size() - 1) + " dependent node(s); pass cascade:true to delete them too",
+                 Json::MakeObject().Set("dependentIds", std::move(ids)));
+    }
+    c.label = "Delete " + n->name;
+    for (auto it = sub.rbegin(); it != sub.rend(); ++it) {  // children first
+      int idx = doc_.IndexOf(*it);
+      Edit e;
+      e.id = *it;
+      e.before = doc_.nodes[idx];
+      e.indexBefore = idx;
+      c.edits.push_back(std::move(e));
+      c.changed.push_back(*it);
+      doc_.nodes.erase(doc_.nodes.begin() + idx);
+    }
+    selection_.erase(std::remove_if(selection_.begin(), selection_.end(), [&](const std::string& s) { return std::find(sub.begin(), sub.end(), s) != sub.end(); }), selection_.end());
+    c.mutated = true;
+    return true;
+  }
+  return err("UNSUPPORTED", "unknown command type '" + t + "'");
+}
+
+}  // namespace anishape::core

@@ -156,6 +156,128 @@ int main(int argc, char** argv) {
   std::vector<uint8_t> rec;
   CHECK(r.ReadbackBgra(&rec, &w, &h) && CountDistinct(rec) > 100, "renders correctly after recovery");
 
+  puts("== shapes, rotated picking, transform gizmo");
+  {
+    Renderer g;
+    Options go;
+    go.composition = false;
+    go.width = 960;
+    go.height = 540;
+    std::string ge;
+    bool gok = g.Init(go, &ge);
+    CHECK(gok, "gizmo-test renderer initialised");
+    if (gok) {
+      using namespace DirectX;
+      auto quatY90 = XMFLOAT4{0, 0.70710678f, 0, 0.70710678f};
+      SceneObject box{1, {0, 0, 0.5f}, {1, 1, 1}, {0.30f, 0.65f, 0.95f}};
+      SceneObject cyl{2, {3, 0, 0.5f}, {1, 1, 1}, {0.95f, 0.55f, 0.30f}};
+      cyl.shape = Shape::Cylinder;
+      SceneObject sph{3, {-3, 0, 0.5f}, {1, 1, 1}, {0.35f, 0.88f, 0.62f}};
+      sph.shape = Shape::Sphere;
+      SceneObject frm{4, {0, -3, 0}, {1, 1, 1}, {1, 1, 1}};
+      frm.shape = Shape::Frame;
+      SceneObject bar{5, {0, 3, 1}, {0.2f, 0.2f, 2}, {0.9f, 0.4f, 0.5f}};
+      bar.rotation = quatY90;
+      g.SetScene({box, cyl, sph, frm, bar});
+      g.RenderFrame();
+      std::vector<uint8_t> shapes;
+      uint32_t gw, gh;
+      CHECK(g.ReadbackBgra(&shapes, &gw, &gh) && CountDistinct(shapes) > 300, "box, cylinder, sphere, frame and rotated bar all render");
+      if (pngPath) WritePng((std::string(pngPath) + ".shapes.png").c_str(), shapes, gw, gh);
+
+      float px, py;
+      g.Project({0.8f, 3, 1}, &px, &py);
+      CHECK(g.Pick(px, py) == 5, "pick follows rotation: end of the rotated bar is hit");
+      g.Project({0, 3, 1.8f}, &px, &py);
+      CHECK(g.Pick(px, py) != 5, "pick follows rotation: the old (unrotated) extent is not hit");
+
+      g.SetScene({box});
+      g.Select(1);
+      int commits = 0;
+      GizmoResult last{};
+      g.onGizmoCommit = [&](const GizmoResult& r) { ++commits; last = r; };
+      const float L = g.Camera().distance * 0.18f;
+      const XMFLOAT3 p0 = {0, 0, 0.5f};
+      float hx, hy, tx, ty;
+
+      g.SetGizmoMode(GizmoMode::None);
+      g.RenderFrame();
+      std::vector<uint8_t> noGizmo;
+      g.ReadbackBgra(&noGizmo, &gw, &gh);
+      g.SetGizmoMode(GizmoMode::Translate);
+      g.RenderFrame();
+      std::vector<uint8_t> withGizmo;
+      g.ReadbackBgra(&withGizmo, &gw, &gh);
+      CHECK(Hash(withGizmo) != Hash(noGizmo), "translate gizmo is drawn over the selection");
+      if (pngPath) WritePng((std::string(pngPath) + ".gizmo.png").c_str(), withGizmo, gw, gh);
+
+      CHECK(!g.GizmoBegin(3, 3) && !g.GizmoActive(), "pressing away from the handles does not start a drag");
+      g.GizmoHandlePixel(0, &hx, &hy);
+      CHECK(g.GizmoBegin(hx, hy) && g.GizmoActive(), "pressing on the X handle starts a drag");
+      g.Project({p0.x + 0.7f * L + 0.5f, p0.y, p0.z}, &tx, &ty);
+      g.GizmoUpdate(tx, ty);
+      CHECK(commits == 0, "no commit while dragging (preview only)");
+      CHECK(g.GizmoEnd() && commits == 1, "release commits exactly once");
+      CHECK(std::abs(last.position.x - 0.5f) < 0.02f && std::abs(last.position.y) < 1e-3f && std::abs(last.position.z - 0.5f) < 1e-3f, "translate along X by +0.5 m, other axes untouched");
+
+      g.SetScene({box});
+      g.Select(1);
+      g.snapTranslate = 0.25f;
+      g.GizmoHandlePixel(1, &hx, &hy);
+      g.GizmoBegin(hx, hy);
+      g.Project({p0.x, p0.y + 0.7f * L + 0.6f, p0.z}, &tx, &ty);
+      g.GizmoUpdate(tx, ty);
+      g.GizmoEnd();
+      CHECK(std::abs(last.position.y - 0.5f) < 1e-3f, "translate snapping rounds a 0.6 m drag to 0.5 m (step 0.25)");
+      g.snapTranslate = 0;
+
+      g.SetScene({box});
+      g.Select(1);
+      g.GizmoHandlePixel(2, &hx, &hy);
+      g.GizmoBegin(hx, hy);
+      g.Project({p0.x, p0.y, p0.z + 0.7f * L + 1.0f}, &tx, &ty);
+      g.GizmoUpdate(tx, ty);
+      g.GizmoCancel();
+      CHECK(!g.GizmoActive() && std::abs(g.Scene()[0].position.z - 0.5f) < 1e-6f, "cancel restores the original transform");
+
+      commits = 0;
+      g.SetGizmoMode(GizmoMode::Scale);
+      g.GizmoHandlePixel(0, &hx, &hy);
+      g.GizmoBegin(hx, hy);
+      g.Project({p0.x + 0.7f * L * 1.5f, p0.y, p0.z}, &tx, &ty);
+      g.GizmoUpdate(tx, ty);
+      g.GizmoEnd();
+      CHECK(commits == 1 && std::abs(last.size.x - 1.5f) < 0.03f && std::abs(last.size.y - 1.f) < 1e-3f, "scale gizmo: dragging the X handle 1.5x scales X only");
+
+      commits = 0;
+      g.SetScene({box});
+      g.Select(1);
+      g.SetGizmoMode(GizmoMode::Rotate);
+      g.GizmoRingPixel(2, 0.6f, &hx, &hy);  // not at a ring intersection (rings meet on the axes)
+      CHECK(g.GizmoBegin(hx, hy), "pressing on the Z ring starts a rotation");
+      g.GizmoRingPixel(2, 0.6f + 1.5707963f, &tx, &ty);
+      g.GizmoUpdate(tx, ty);
+      g.GizmoEnd();
+      CHECK(commits == 1 && std::abs(last.rotation.z - 0.70710678f) < 0.02f && std::abs(last.rotation.w - 0.70710678f) < 0.02f && std::abs(last.rotation.x) < 0.02f &&
+                std::abs(last.rotation.y) < 0.02f,
+            "rotate gizmo: a 90 degree ring drag yields a 90 degree rotation about Z");
+
+      commits = 0;
+      SceneObject rot = box;
+      rot.rotation = {0, 0, 0.70710678f, 0.70710678f};  // 90 deg about Z: local X == world Y
+      g.SetScene({rot});
+      g.Select(1);
+      g.SetGizmoMode(GizmoMode::Translate);
+      g.SetGizmoLocal(true);
+      g.GizmoHandlePixel(0, &hx, &hy);
+      g.GizmoBegin(hx, hy);
+      g.Project({p0.x, p0.y + 0.7f * L + 0.4f, p0.z}, &tx, &ty);
+      g.GizmoUpdate(tx, ty);
+      g.GizmoEnd();
+      CHECK(commits == 1 && std::abs(last.position.y - 0.4f) < 0.02f && std::abs(last.position.x) < 1e-3f, "local-space gizmo moves along the object's own X (= world Y here)");
+    }
+  }
+
   printf("== shared-target interop (D3D12 render -> D3D11 read, as used by the composition surface)\n");
   {
     Renderer sr;

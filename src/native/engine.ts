@@ -5,16 +5,33 @@ type Raw = {
   getAdapters(): Promise<string>;
   telemetry(viewportId: string): Promise<string>;
   command(viewportId: string, json: string): Promise<string>;
+  docCommand(json: string): Promise<string>;
+  docState(): Promise<string>;
+  projectNew(): Promise<string>;
+  projectOpen(path: string): Promise<string>;
+  projectSave(path: string, saveAs: boolean): Promise<string>;
+  autosaveNow(): Promise<string>;
+  recoveryList(): Promise<string>;
+  recoveryRestore(file: string): Promise<string>;
+  recoveryDiscard(file: string): Promise<string>;
+  tempDir(): Promise<string>;
+  testMinimizeRestore(): Promise<string>;
+  launchArgs(): Promise<string>;
+  writeReport(json: string): Promise<string>;
+  quit(): void;
 };
 const raw = NativeModules.AnishapeEngine as Raw | undefined;
+export const nativeAvailable = !!raw;
 
+// ---------------------------------------------------------------- viewport
 export type AdapterInfo = {
   name: string; vendorId: number; deviceId: number; luid: string; dedicatedVramMB: number; sharedMemMB: number;
   driver: string; software: boolean; d3d12: boolean; resourceBindingTier: number; maxShaderModel: string; selected: boolean;
 };
 export type ViewportTelemetry = {
   adapter: string; width: number; height: number; fps: number; cpuFrameMs: number; gpuFrameMs: number;
-  vramUsedMB: number; vramBudgetMB: number; frames: number; deviceRecreations: number; selected: number; ortho: boolean; error?: string;
+  vramUsedMB: number; vramBudgetMB: number; frames: number; deviceRecreations: number; selected: number; ortho: boolean;
+  objects: number; docRevision: number; gizmo: number; error?: string;
 };
 export type ViewportEvent =
   | {type: 'ready'; adapter: string}
@@ -22,14 +39,6 @@ export type ViewportEvent =
   | {type: 'deviceRecreated'}
   | {type: 'error'; message: string};
 
-type Test = {testMinimizeRestore(): Promise<string>; launchArgs(): Promise<string>; writeReport(json: string): Promise<string>; quit(): void};
-const testApi = NativeModules.AnishapeEngine as Test | undefined;
-export const launchArgs = async (): Promise<string> => (testApi ? testApi.launchArgs() : '');
-export const writeReport = (json: string) => testApi?.writeReport(json);
-export const testMinimizeRestore = async (): Promise<string> => (testApi ? testApi.testMinimizeRestore() : "unavailable");
-export const quitApp = () => testApi?.quit();
-
-export const nativeAvailable = !!raw;
 export const getAdapters = async (): Promise<AdapterInfo[]> => (raw ? JSON.parse(await raw.getAdapters()) : []);
 export const getTelemetry = async (id: string): Promise<ViewportTelemetry | null> => {
   if (!raw) { return null; }
@@ -43,3 +52,64 @@ export const onViewportEvent = (cb: (e: ViewportEvent) => void) => {
   });
   return () => sub.remove();
 };
+
+// ---------------------------------------------------------------- document (versioned command API, see docs/api)
+export type V3 = [number, number, number];
+export type DocNode = {
+  id: string; name: string; parent: string | null; kind: 'box' | 'cylinder' | 'sphere' | 'frame';
+  translation: V3; rotation: [number, number, number, number]; scale: V3; color: V3; roughness: number; metallic: number;
+};
+export type DocState = {
+  meta: {projectId: string; name: string}; nodes: DocNode[]; revision: number; dirty: boolean;
+  undoDepth: number; redoDepth: number; selection: string[]; path: string;
+};
+export type DocResponse = {
+  ok: boolean; requestId: string; revision: number; changedIds: string[]; diagnostics: unknown[];
+  error?: {code: string; message: string; details: any}; result?: any;
+};
+export type DocumentEvent =
+  | {type: 'document.changed'; data: {revision: number; changedIds?: string[]; reset?: boolean}}
+  | {type: 'selection.changed'; data: {ids: string[]}}
+  | {type: 'deleteBlocked'; id: string; dependents: number}
+  | {type: 'commandRejected'; code: string; message: string}
+  | {type: 'shortcut'; name: 'save' | 'saveAs'};
+
+let knownRevision = 0;
+export const docState = async (): Promise<DocState> => {
+  const s: DocState = JSON.parse(await raw!.docState());
+  knownRevision = s.revision;
+  return s;
+};
+export const onDocumentEvent = (cb: (e: DocumentEvent) => void) => {
+  const sub = DeviceEventEmitter.addListener('anishapeDocument', (s: string) => {
+    try {
+      const e = JSON.parse(s);
+      if (e.type === 'document.changed') { knownRevision = e.data.revision; }
+      cb(e);
+    } catch {}
+  });
+  return () => sub.remove();
+};
+/** Sends a typed command. Mutating commands carry the last revision this client saw (stale => REVISION_CONFLICT). */
+export const docCommand = async (type: string, payload: object = {}, expectedRevision?: number): Promise<DocResponse> => {
+  // Events can lag behind a command that just ran, so re-read the authoritative revision unless the caller pins one.
+  if (expectedRevision === undefined) { await docState(); }
+  return JSON.parse(await raw!.docCommand(JSON.stringify({apiVersion: 1, requestId: `ui-${Date.now()}`, type, payload, expectedRevision: expectedRevision ?? knownRevision})));
+};
+
+export type ProjectResult = {ok: boolean; error?: string; cancelled?: boolean; path?: string};
+export const projectNew = async (): Promise<ProjectResult> => JSON.parse(await raw!.projectNew());
+export const projectOpen = async (path = ''): Promise<ProjectResult> => JSON.parse(await raw!.projectOpen(path));
+export const projectSave = async (path = '', saveAs = false): Promise<ProjectResult> => JSON.parse(await raw!.projectSave(path, saveAs));
+export const autosaveNow = async (): Promise<ProjectResult> => JSON.parse(await raw!.autosaveNow());
+export type RecoveryItem = {file: string; projectId: string; name: string};
+export const recoveryList = async (): Promise<RecoveryItem[]> => JSON.parse(await raw!.recoveryList()).items ?? [];
+export const recoveryRestore = async (file: string): Promise<ProjectResult> => JSON.parse(await raw!.recoveryRestore(file));
+export const recoveryDiscard = async (file: string): Promise<ProjectResult> => JSON.parse(await raw!.recoveryDiscard(file));
+export const tempDir = async (): Promise<string> => raw!.tempDir();
+
+// ---------------------------------------------------------------- self-test plumbing
+export const launchArgs = async (): Promise<string> => (raw ? raw.launchArgs() : '');
+export const writeReport = (json: string) => raw?.writeReport(json);
+export const testMinimizeRestore = async (): Promise<string> => (raw ? raw.testMinimizeRestore() : 'unavailable');
+export const quitApp = () => raw?.quit();

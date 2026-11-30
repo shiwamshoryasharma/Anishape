@@ -1,79 +1,146 @@
-// M1 evidence screen: native D3D12 viewport inside React Native Windows, with RN overlays above it.
-// Launch with:  AnishapeStudio.exe --viewport-lab            (interactive)
-//               AnishapeStudio.exe --viewport-lab --selftest (drives native commands, writes %TEMP%\anishape-m1-selftest.json, exits)
-import React, {useEffect, useRef, useState} from 'react';
-import {Pressable, ScrollView, Text, View} from 'react-native';
+// M2 workbench lab: native D3D12 viewport + document-driven outliner/inspector, undo/redo, save/open/recovery.
+// Launch:  AnishapeStudio.exe --viewport-lab               (interactive)
+//          AnishapeStudio.exe --viewport-lab --selftest     (drives the real commands, writes %TEMP%\anishape-m1-selftest.json, exits)
+import React, {useCallback, useEffect, useRef, useState} from 'react';
+import {Pressable, ScrollView, Text, TextInput, View} from 'react-native';
 import AnishapeViewport from './native/AnishapeViewportNativeComponent';
 import {
-  AdapterInfo, ViewportEvent, ViewportTelemetry, command, getAdapters, getTelemetry, launchArgs, nativeAvailable, onViewportEvent, quitApp, testMinimizeRestore, writeReport,
+  AdapterInfo, DocNode, DocState, DocumentEvent, RecoveryItem, ViewportEvent, ViewportTelemetry, autosaveNow, command, docCommand, docState, getAdapters,
+  getTelemetry, launchArgs, nativeAvailable, onDocumentEvent, onViewportEvent, projectNew, projectOpen, projectSave, quitApp, recoveryDiscard, recoveryList,
+  recoveryRestore, tempDir, testMinimizeRestore, writeReport,
 } from './native/engine';
 import {C} from './theme';
+import {Btn, Chip, NumField, Row, Section} from './ui';
 
 const ID = 'main';
-const names: Record<number, string> = {0: 'none', 1: 'Box A', 2: 'Box B', 3: 'Box C'};
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+const rad2deg = (r: number) => (r * 180) / Math.PI;
+const deg2rad = (d: number) => (d * Math.PI) / 180;
+const swatches: [number, number, number][] = [[0.62, 0.7, 0.86], [0.3, 0.65, 0.95], [0.95, 0.55, 0.3], [0.35, 0.88, 0.62], [0.9, 0.35, 0.45], [0.75, 0.55, 0.95], [0.92, 0.92, 0.94], [0.98, 0.82, 0.3]];
+const hex = (c: number[]) => '#' + c.map(v => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, '0')).join('');
 
-const Btn = ({label, onPress, active}: {label: string; onPress: () => void; active?: boolean}) => (
-  <Pressable onPress={onPress} style={{paddingHorizontal: 10, height: 28, borderRadius: 7, justifyContent: 'center', borderWidth: 1,
-    borderColor: active ? C.accent : C.line2, backgroundColor: active ? C.accent + '22' : '#0d111bdd'}}>
-    <Text style={{color: active ? C.accent : C.text, fontSize: 12, fontWeight: '600'}}>{label}</Text>
-  </Pressable>
-);
+/** Quaternion (x,y,z,w) -> URDF roll/pitch/yaw in degrees. */
+function quatToRpyDeg(q: number[]): [number, number, number] {
+  const [x, y, z, w] = q;
+  const roll = Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y));
+  const pitch = Math.asin(Math.max(-1, Math.min(1, 2 * (w * y - z * x))));
+  const yaw = Math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z));
+  return [rad2deg(roll), rad2deg(pitch), rad2deg(yaw)];
+}
 
 export default function ViewportLab() {
+  const [doc, setDoc] = useState<DocState | null>(null);
   const [adapters, setAdapters] = useState<AdapterInfo[]>([]);
   const [t, setT] = useState<ViewportTelemetry | null>(null);
   const [log, setLog] = useState<string[]>([]);
-  const [menu, setMenu] = useState(false);
-  const [ortho, setOrtho] = useState(false);
-  const [panelW, setPanelW] = useState(330);
+  const [gizmo, setGizmo] = useState<'none' | 'translate' | 'rotate' | 'scale'>('none');
+  const [local, setLocal] = useState(false);
+  const [recovery, setRecovery] = useState<RecoveryItem[]>([]);
+  const [confirm, setConfirm] = useState<null | {kind: 'delete'; id: string; dependents: number} | {kind: 'discard'; next: 'new' | 'open'}>(null);
   const waiters = useRef<((e: ViewportEvent) => void)[]>([]);
-  const push = (s: string) => setLog(l => [s, ...l].slice(0, 6));
+  const push = (s: string) => setLog(l => [s, ...l].slice(0, 7));
+
+  const refresh = useCallback(async () => { try { setDoc(await docState()); } catch {} }, []);
 
   useEffect(() => {
     getAdapters().then(setAdapters);
-    const off = onViewportEvent((e: ViewportEvent) => {
-      if (e.type === 'selection') { push(`selection -> ${names[e.id] ?? e.id}`); }
-      else if (e.type === 'ready') { push(`viewport ready on ${e.adapter}`); }
+    refresh();
+    recoveryList().then(setRecovery).catch(() => {});
+    const offV = onViewportEvent((e: ViewportEvent) => {
+      if (e.type === 'ready') { push(`viewport ready on ${e.adapter}`); }
       else if (e.type === 'deviceRecreated') { push('device recreated (recovered from device loss)'); }
       else if (e.type === 'error') { push(`error: ${e.message}`); }
       const w = waiters.current;
       waiters.current = [];
       w.forEach(f => f(e));
     });
+    const offD = onDocumentEvent((e: DocumentEvent) => {
+      if (e.type === 'document.changed' || e.type === 'selection.changed') { refresh(); }
+      else if (e.type === 'deleteBlocked') { setConfirm({kind: 'delete', id: e.id, dependents: e.dependents}); }
+      else if (e.type === 'commandRejected') { push(`rejected: ${e.code} - ${e.message}`); refresh(); }
+      else if (e.type === 'shortcut') { save(e.name === 'saveAs'); }
+    });
     const i = setInterval(() => getTelemetry(ID).then(setT), 500);
     launchArgs().then(a => { if (a.includes('--selftest')) { runSelfTest(); } });
-    return () => { off(); clearInterval(i); };
+    return () => { offV(); offD(); clearInterval(i); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const cmd = async (type: string, payload: object = {}) => {
+    const r = await docCommand(type, payload);
+    if (!r.ok) { push(`${type}: ${r.error?.code} - ${r.error?.message}`); }
+    return r;
+  };
+  const save = async (saveAs: boolean) => {
+    const r = await projectSave('', saveAs);
+    if (r.ok) { push(`saved ${r.path}`); } else if (!r.cancelled) { push(`save failed: ${r.error}`); }
+    refresh();
+  };
+  const withDiscardCheck = (next: 'new' | 'open', action: () => Promise<unknown>) => (doc?.dirty ? setConfirm({kind: 'discard', next}) : action().then(refresh));
+  const doNew = async () => { await projectNew(); refresh(); };
+  const doOpen = async () => { const r = await projectOpen(''); if (!r.ok && !r.cancelled) { push(`open failed: ${r.error}`); } refresh(); };
+
+  const sel = doc?.nodes.find(n => n.id === doc.selection[0]) ?? null;
+  const setGizmoMode = (m: typeof gizmo, l = local) => { setGizmo(m); command(ID, {type: 'viewport.gizmo', mode: m, local: l}); };
+
+  // ---------------------------------------------------------------- M1 + M2 self-test (no input injection)
   const nextEvent = (type: string, timeoutMs = 6000) =>
     new Promise<ViewportEvent | null>(resolve => {
       const timer = setTimeout(() => resolve(null), timeoutMs);
-      const w = (e: ViewportEvent) => {
-        if (e.type === type) { clearTimeout(timer); resolve(e); } else { waiters.current.push(w); }
-      };
+      const w = (e: ViewportEvent) => { if (e.type === type) { clearTimeout(timer); resolve(e); } else { waiters.current.push(w); } };
       waiters.current.push(w);
     });
 
   async function runSelfTest() {
+    try {
+      await runSelfTestInner();
+    } catch (e: any) {
+      await writeReport(JSON.stringify({pass: false, error: String(e?.message ?? e), stack: String(e?.stack ?? '')}));
+      quitApp();
+    }
+  }
+
+  async function runSelfTestInner() {
     const checks: {name: string; pass: boolean; detail: string}[] = [];
-    const ok = (name: string, pass: boolean, detail = '') => checks.push({name, pass, detail});
+    const ok = (name: string, pass: boolean, detail = '') => { checks.push({name, pass, detail}); writeReport(JSON.stringify({running: true, checks})); };
     const tel = async () => (await getTelemetry(ID)) as ViewportTelemetry;
+    const near = (a: number, b: number, tol: number) => Math.abs(a - b) <= tol;
+    const waitFor = async (pred: () => Promise<boolean>, ms = 4000) => { for (let i = 0; i < ms / 100; i++) { if (await pred()) { return true; } await sleep(100); } return false; };
+    const node = async (id: string) => (await docState()).nodes.find(n => n.id === id)!;
+
+    let docEvents = 0;
+    const offCount = onDocumentEvent(() => { docEvents++; });
+    await projectNew();
+    await sleep(300);
+    const a = (await docCommand('scene.node.create', {kind: 'box', name: 'A', translation: [0, 0, 0.5]})).result.id as string;
+    const b = (await docCommand('scene.node.create', {kind: 'cylinder', name: 'B', translation: [2.2, 0.6, 0.4], scale: [0.8, 0.8, 0.8]})).result.id as string;
+    const c = (await docCommand('scene.node.create', {kind: 'sphere', name: 'C', translation: [-1.8, -1.2, 0.75]})).result.id as string;
+
+    // ---- M1 checks, now with a document-driven scene
     let tm = await tel();
-    for (let i = 0; i < 40 && !(tm && tm.frames > 0); i++) { await sleep(250); tm = await tel(); }
+    for (let i = 0; i < 40 && !(tm && tm.frames > 0 && tm.objects === 3); i++) { await sleep(250); tm = await tel(); }
     ok('native viewport renders its first frame', !!tm && tm.frames > 0, tm ? `frames=${tm.frames}` : 'no telemetry');
+    ok('document edits reach the native renderer (3 nodes -> 3 render objects)', tm?.objects === 3, `objects=${tm?.objects}`);
+    ok('document events reach JavaScript (change + selection)', docEvents >= 5, `events=${docEvents}`);
+    offCount();
     ok('telemetry reports the real DXGI adapter', !!tm?.adapter && !/Basic Render/i.test(tm.adapter), tm?.adapter ?? '');
     const ad = await getAdapters();
-    const sel = ad.find(a => a.selected);
-    ok('selected adapter is hardware D3D12', !!sel && sel.d3d12 && !sel.software, sel?.name ?? 'none');
+    const selAd = ad.find(x => x.selected);
+    ok('selected adapter is hardware D3D12', !!selAd && selAd.d3d12 && !selAd.software, selAd?.name ?? 'none');
     const width0 = tm?.width ?? 0;
 
-    for (const id of [1, 2, 3, 0]) {
+    for (const [name, id] of [['A', a], ['B', b], ['C', c]] as const) {
       const p = nextEvent('selection');
-      command(ID, {type: 'viewport.pickObject', id});
+      command(ID, {type: 'viewport.pickObject', nodeId: id});
       const e = (await p) as any;
-      ok(id ? `ray pick through object ${id} centre selects it` : 'ray pick on empty space selects nothing', e?.id === id, `got ${e?.id}`);
+      const st = await docState();
+      ok(`ray pick through object ${name} selects it in the DOCUMENT`, !!e && e.id > 0 && st.selection.length === 1 && st.selection[0] === id, `selection=${st.selection.join(',')}`);
+    }
+    {
+      const p = nextEvent('selection');
+      command(ID, {type: 'viewport.pickObject', nodeId: ''});
+      const e = (await p) as any;
+      ok('ray pick on empty space clears the selection', e?.id === 0 && (await docState()).selection.length === 0);
     }
 
     await sleep(1600);
@@ -87,17 +154,16 @@ export default function ViewportLab() {
     await sleep(900);
     const f3 = (await tel()).frames;
     ok('commands wake the render thread (render on demand)', f3 > f2, `frames ${f2} -> ${f3}`);
-
     command(ID, {type: 'viewport.orthographic', on: true});
     await sleep(900);
     ok('orthographic toggle applied natively', (await tel()).ortho === true);
     command(ID, {type: 'viewport.orthographic', on: false});
-
-    setPanelW(120);  // RN layout change => native swap of render-target size through the Fabric layout callback
+    command(ID, {type: 'camera.preset', preset: 'iso'});
+    command(ID, {type: 'viewport.frame'});
+    setPanelW(120);
     await sleep(1500);
     const width1 = (await tel()).width;
     ok('RN layout change resizes the native render target', width1 > width0, `width ${width0} -> ${width1}`);
-
     const fBefore = (await tel()).frames;
     const mr = await testMinimizeRestore().catch(e => String(e?.message ?? e));
     ok('window can be minimised and restored (viewport survives)', mr === 'minimized-and-restored', mr);
@@ -105,7 +171,88 @@ export default function ViewportLab() {
     await sleep(900);
     const tAfterMin = await tel();
     ok('rendering resumes after minimise/restore', tAfterMin.frames > fBefore && tAfterMin.deviceRecreations === 0, `frames ${fBefore} -> ${tAfterMin.frames}`);
+    command(ID, {type: 'camera.preset', preset: 'iso'});
+    command(ID, {type: 'viewport.frame'});
 
+    // ---- M2: native gizmos commit ONE document command per drag
+    const pickA = nextEvent('selection');
+    command(ID, {type: 'viewport.pickObject', nodeId: a});
+    await pickA;
+    const s0 = await docState();
+    const undo0 = s0.undoDepth;
+    command(ID, {type: 'debug.gizmoDrag', mode: 'translate', axis: 0, amount: 0.5});
+    ok('translate gizmo drag commits to the document', await waitFor(async () => (await docState()).revision > s0.revision), 'no revision change');
+    const s1 = await docState();
+    const nA1 = await node(a);
+    ok('gizmo translate moved X by +0.5 m and left Y/Z alone', near(nA1.translation[0], 0.5, 0.03) && near(nA1.translation[1], 0, 1e-3) && near(nA1.translation[2], 0.5, 1e-3), `t=${nA1.translation.map(v => v.toFixed(3)).join(',')}`);
+    ok('the whole drag is ONE undo step', s1.undoDepth === undo0 + 1, `undoDepth ${undo0} -> ${s1.undoDepth}`);
+    await docCommand('history.undo', {});
+    ok('undo reverts the gizmo move exactly', near((await node(a)).translation[0], 0, 1e-9));
+    await docCommand('history.redo', {});
+    ok('redo re-applies it', near((await node(a)).translation[0], 0.5, 0.03));
+
+    const rv = (await docState()).revision;
+    command(ID, {type: 'debug.gizmoDrag', mode: 'rotate', axis: 2, amount: 90});
+    await waitFor(async () => (await docState()).revision > rv);
+    const q = (await node(a)).rotation;
+    ok('rotate gizmo: 90 degree ring drag stores a 90 degree rotation about Z', near(q[2], 0.7071, 0.03) && near(q[3], 0.7071, 0.03), `q=${q.map(v => v.toFixed(3)).join(',')}`);
+    const rv2 = (await docState()).revision;
+    command(ID, {type: 'debug.gizmoDrag', mode: 'scale', axis: 0, amount: 1.5});
+    await waitFor(async () => (await docState()).revision > rv2);
+    const sc = (await node(a)).scale;
+    ok('scale gizmo: X handle 1.5x scales X only', near(sc[0], 1.5, 0.05) && near(sc[1], 1, 1e-3), `scale=${sc.map(v => v.toFixed(3)).join(',')}`);
+    command(ID, {type: 'viewport.gizmo', mode: 'none'});
+
+    // ---- M2: command API behaviour
+    const cur = await docState();
+    const stale = await docCommand('scene.node.rename', {id: a, name: 'stale'}, cur.revision - 1);
+    ok('stale expectedRevision is rejected (REVISION_CONFLICT)', !stale.ok && stale.error?.code === 'REVISION_CONFLICT', stale.error?.code ?? 'accepted');
+    const child = (await docCommand('scene.node.create', {kind: 'box', name: 'child', parentId: a})).result.id as string;
+    const del = await docCommand('scene.node.delete', {id: a});
+    ok('deleting a node with dependents is refused with the dependent list', !del.ok && del.error?.code === 'HAS_DEPENDENTS' && del.error.details.dependentIds.length === 1, del.error?.code ?? '');
+    const casc = await docCommand('scene.node.delete', {id: a, cascade: true});
+    ok('cascade delete removes the subtree', casc.ok && (await docState()).nodes.length === 2, `nodes=${(await docState()).nodes.length}`);
+    await waitFor(async () => (await tel()).objects === 2);
+    ok('renderer drops deleted nodes', (await tel()).objects === 2);
+    await docCommand('history.undo', {});
+    const afterUndo = await docState();
+    ok('undo restores the deleted subtree', afterUndo.nodes.length === 4 && !!afterUndo.nodes.find(n => n.id === child));
+    await waitFor(async () => (await tel()).objects === 4);
+    ok('renderer follows the undo', (await tel()).objects === 4);
+
+    // ---- M2: save / open / recovery
+    const dir = await tempDir();
+    const file = `${dir}anishape-m2-selftest.anishape`;
+    const before = await docState();
+    const sv = await projectSave(file, false);
+    ok('save writes a verified project file', sv.ok, sv.error ?? '');
+    ok('project is clean right after saving', !(await docState()).dirty);
+    await docCommand('scene.node.rename', {id: b, name: 'B-edited'});
+    ok('an edit makes the project dirty', (await docState()).dirty);
+    await projectNew();
+    ok('new project is empty', (await docState()).nodes.length === 0);
+    const op = await projectOpen(file);
+    const reopened = await docState();
+    ok('open restores the saved document', op.ok && reopened.nodes.length === before.nodes.length && reopened.meta.projectId === before.meta.projectId && !reopened.dirty, op.error ?? '');
+    ok('restored node data is exact', JSON.stringify(reopened.nodes) === JSON.stringify(before.nodes));
+    const bad = await projectOpen(`${dir}does-not-exist.anishape`);
+    ok('opening a missing file reports an error and keeps the open document', !bad.ok && !bad.cancelled && (await docState()).nodes.length === before.nodes.length, bad.error ?? '');
+
+    await docCommand('scene.node.create', {kind: 'sphere', name: 'unsaved work'});
+    const as = await autosaveNow();
+    const rl = await recoveryList();
+    const mine = rl.find(r => r.projectId === before.meta.projectId);
+    ok('autosave writes a recovery file that is listed for this project', as.ok && !!mine, as.error ?? '');
+    ok('autosave did not modify the user file', JSON.stringify((await (async () => { await projectNew(); await projectOpen(file); return docState(); })()).nodes) === JSON.stringify(before.nodes));
+    if (mine) {
+      const rr = await recoveryRestore(mine.file);
+      const restored = await docState();
+      ok('recovery restores the unsaved work (marked dirty)', rr.ok && restored.nodes.some(n => n.name === 'unsaved work') && restored.dirty, rr.error ?? '');
+      await recoveryDiscard(mine.file);
+      ok('discarding removes the recovery entry', !(await recoveryList()).some(r => r.projectId === before.meta.projectId));
+    }
+
+    // ---- device loss last (scene is document-driven, must come back identical)
     const rec = nextEvent('deviceRecreated', 8000);
     command(ID, {type: 'debug.removeDevice'});
     const re = await rec;
@@ -114,67 +261,138 @@ export default function ViewportLab() {
     command(ID, {type: 'camera.preset', preset: 'iso'});
     await sleep(900);
     const t5 = await tel();
-    ok('rendering continues after device recovery', t5.deviceRecreations === 1 && t5.frames > f3, `recreations=${t5.deviceRecreations} frames=${t5.frames}`);
+    ok('rendering continues after device recovery with the document scene', t5.deviceRecreations === 1 && t5.objects === (await docState()).nodes.length, `recreations=${t5.deviceRecreations} objects=${t5.objects}`);
 
-    const pass = checks.every(c => c.pass);
+    const pass = checks.every(x => x.pass);
     await writeReport(JSON.stringify({pass, checks, telemetry: t5}, null, 2));
     quitApp();
   }
 
+  const [panelW, setPanelW] = useState(330);
+
   if (!nativeAvailable) {
     return <View style={{flex: 1, backgroundColor: C.bg, padding: 24}}><Text style={{color: C.bad}}>AnishapeEngine native module not found.</Text></View>;
   }
-  const cmd = (c: object) => command(ID, c)?.catch(e => push(`command failed: ${e?.message ?? e}`));
-  const sel = t ? names[t.selected] ?? String(t.selected) : '-';
+
+  // ---------------------------------------------------------------- UI
+  const roots = doc?.nodes.filter(n => !n.parent) ?? [];
+  const order: {n: DocNode; depth: number}[] = [];
+  const walk = (n: DocNode, depth: number) => { order.push({n, depth}); doc?.nodes.filter(x => x.parent === n.id).forEach(x => walk(x, depth + 1)); };
+  roots.forEach(r => walk(r, 0));
+  const upd = (patch: object) => sel && cmd('scene.node.transform', {id: sel.id, ...patch});
+  const rpy = sel ? quatToRpyDeg(sel.rotation) : [0, 0, 0];
+  const add = (kind: string) => cmd('scene.node.create', {kind, translation: [0, 0, kind === 'frame' ? 0 : 0.5]});
 
   return (
     <View style={{flex: 1, backgroundColor: C.bg}}>
-      <View style={{height: 48, paddingLeft: 16, justifyContent: 'center'}}>
-        <Text style={{color: C.text, fontSize: 13, fontWeight: '800', letterSpacing: 4}}>ANISHAPE · NATIVE VIEWPORT LAB (M1)</Text>
+      <View style={{height: 44, paddingHorizontal: 16, flexDirection: 'row', alignItems: 'center', gap: 12}}>
+        <Text style={{color: C.text, fontSize: 13, fontWeight: '800', letterSpacing: 4}}>ANISHAPE</Text>
+        <Chip text="M2" color={C.accent2} />
+        <Text style={{color: C.dim, fontSize: 12}}>{doc?.meta.name ?? '...'}{doc?.dirty ? ' *' : ''}{doc?.path ? `  -  ${doc.path}` : ''}</Text>
+        <View style={{flex: 1}} />
+        <Text style={{color: C.faint, fontSize: 11.5}}>rev {doc?.revision ?? 0} · undo {doc?.undoDepth ?? 0} · redo {doc?.redoDepth ?? 0}</Text>
       </View>
+      <View style={{flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingHorizontal: 12, paddingBottom: 8, alignItems: 'center'}}>
+        <Btn compact label="New" onPress={() => withDiscardCheck('new', doNew)} />
+        <Btn compact label="Open…" onPress={() => withDiscardCheck('open', doOpen)} />
+        <Btn compact label="Save" onPress={() => save(false)} />
+        <Btn compact label="Save as…" onPress={() => save(true)} />
+        <Btn compact label="Undo" disabled={!doc || doc.undoDepth === 0} onPress={() => cmd('history.undo')} />
+        <Btn compact label="Redo" disabled={!doc || doc.redoDepth === 0} onPress={() => cmd('history.redo')} />
+        <Btn compact label="Box" onPress={() => add('box')} />
+        <Btn compact label="Cylinder" onPress={() => add('cylinder')} />
+        <Btn compact label="Sphere" onPress={() => add('sphere')} />
+        <Btn compact label="Frame" onPress={() => add('frame')} />
+        <Btn compact label="Delete" tone={C.bad} disabled={!sel} onPress={async () => { if (sel) { const r = await docCommand('scene.node.delete', {id: sel.id}); if (!r.ok && r.error?.code === 'HAS_DEPENDENTS') { setConfirm({kind: 'delete', id: sel.id, dependents: r.error.details.dependentIds.length}); } } }} />
+        <View style={{width: 1, height: 22, backgroundColor: C.line2, marginHorizontal: 4}} />
+        <Btn compact label="Q Select" active={gizmo === 'none'} onPress={() => setGizmoMode('none')} />
+        <Btn compact label="W Move" active={gizmo === 'translate'} onPress={() => setGizmoMode('translate')} />
+        <Btn compact label="E Rotate" active={gizmo === 'rotate'} onPress={() => setGizmoMode('rotate')} />
+        <Btn compact label="R Scale" active={gizmo === 'scale'} onPress={() => setGizmoMode('scale')} />
+        <Btn compact label={local ? 'Local' : 'World'} onPress={() => { setLocal(!local); setGizmoMode(gizmo, !local); }} />
+        <Btn compact label="Frame" onPress={() => command(ID, {type: 'viewport.frame'})} />
+      </View>
+
+      {recovery.length > 0 && (
+        <View style={{marginHorizontal: 12, marginBottom: 6, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: C.warn + '88', backgroundColor: C.warn + '14', flexDirection: 'row', alignItems: 'center', gap: 10}}>
+          <Text style={{color: C.text, fontSize: 12.5, flex: 1}}>Unsaved work was recovered from "{recovery[0].name}". Restore it?</Text>
+          <Btn compact label="Restore" tone={C.good} onPress={async () => { const r = await recoveryRestore(recovery[0].file); if (r.ok) { setRecovery([]); refresh(); } else { push(`recovery failed: ${r.error}`); } }} />
+          <Btn compact label="Discard" tone={C.bad} onPress={async () => { await recoveryDiscard(recovery[0].file); setRecovery(await recoveryList()); }} />
+        </View>
+      )}
+      {confirm && (
+        <View style={{marginHorizontal: 12, marginBottom: 6, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: C.bad + '88', backgroundColor: C.bad + '14', flexDirection: 'row', alignItems: 'center', gap: 10}}>
+          <Text style={{color: C.text, fontSize: 12.5, flex: 1}}>
+            {confirm.kind === 'delete' ? `This node has ${confirm.dependents} dependent node(s). Delete them too?` : 'You have unsaved changes. Discard them?'}
+          </Text>
+          <Btn compact label={confirm.kind === 'delete' ? 'Delete all' : 'Discard'} tone={C.bad} onPress={async () => {
+            const c = confirm;
+            setConfirm(null);
+            if (c.kind === 'delete') { await cmd('scene.node.delete', {id: c.id, cascade: true}); } else { await (c.next === 'new' ? doNew() : doOpen()); }
+            refresh();
+          }} />
+          <Btn compact label="Cancel" onPress={() => setConfirm(null)} />
+        </View>
+      )}
+
       <View style={{flex: 1, flexDirection: 'row'}}>
+        <View style={{width: 230, backgroundColor: C.panel, borderRightWidth: 1, borderRightColor: C.line}}>
+          <Text style={{color: C.dim, fontSize: 11, fontWeight: '700', letterSpacing: 1.4, padding: 12}}>OUTLINER · {doc?.nodes.length ?? 0}</Text>
+          <ScrollView contentContainerStyle={{paddingHorizontal: 8}}>
+            {order.length === 0 && <Text style={{color: C.faint, fontSize: 12, padding: 8}}>Empty project. Add a shape from the toolbar, open a file, or press New.</Text>}
+            {order.map(({n, depth}) => (
+              <Pressable key={n.id} onPress={() => cmd('scene.select', {ids: [n.id]})}
+                style={{height: 30, justifyContent: 'center', paddingLeft: 8 + depth * 14, borderRadius: 7, borderWidth: 1,
+                  backgroundColor: doc?.selection[0] === n.id ? C.accent + '1c' : 'transparent', borderColor: doc?.selection[0] === n.id ? C.accent + '66' : 'transparent'}}>
+                <Text numberOfLines={1} style={{color: doc?.selection[0] === n.id ? C.text : C.dim, fontSize: 12.5}}>{n.kind === 'frame' ? '◇' : n.kind === 'sphere' ? '●' : n.kind === 'cylinder' ? '▮' : '■'}  {n.name}</Text>
+              </Pressable>
+            ))}
+          </ScrollView>
+        </View>
+
         <View style={{flex: 1, margin: 8, borderRadius: 8, overflow: 'hidden'}}>
           <AnishapeViewport testID={ID} focusable style={{flex: 1}} />
-          {/* React Native overlays composited above the native viewport */}
-          <View style={{position: 'absolute', left: 10, top: 10, flexDirection: 'row', gap: 6}}>
-            <Btn label="Menu ▾" active={menu} onPress={() => setMenu(m => !m)} />
-            <Btn label="Iso" onPress={() => cmd({type: 'camera.preset', preset: 'iso'})} />
-            <Btn label="Front" onPress={() => cmd({type: 'camera.preset', preset: 'front'})} />
-            <Btn label="Top" onPress={() => cmd({type: 'camera.preset', preset: 'top'})} />
-            <Btn label="Frame" onPress={() => cmd({type: 'viewport.frame'})} />
-            <Btn label="Ortho" active={ortho} onPress={() => { setOrtho(!ortho); cmd({type: 'viewport.orthographic', on: !ortho}); }} />
-          </View>
-          {menu && (
-            <View style={{position: 'absolute', left: 10, top: 44, width: 230, backgroundColor: C.panel2, borderRadius: 10, borderWidth: 1, borderColor: C.line2, padding: 6}}>
-              {[['Select Box A', {type: 'viewport.select', id: 1}], ['Select Box B', {type: 'viewport.select', id: 2}], ['Clear selection', {type: 'viewport.select', id: 0}],
-                ['Simulate device loss (test)', {type: 'debug.removeDevice'}]].map(([l, c]) => (
-                <Pressable key={l as string} onPress={() => { cmd(c as object); setMenu(false); }} style={{height: 30, justifyContent: 'center', paddingHorizontal: 10}}>
-                  <Text style={{color: C.text, fontSize: 12.5}}>{l as string}</Text>
-                </Pressable>
-              ))}
-            </View>
-          )}
         </View>
-        <ScrollView style={{width: panelW, backgroundColor: C.panel, borderLeftWidth: 1, borderLeftColor: C.line}} contentContainerStyle={{padding: 14, gap: 6}}>
-          <Text style={{color: C.dim, fontSize: 11, fontWeight: '700', letterSpacing: 1.4}}>NATIVE TELEMETRY</Text>
-          {t ? (<>
-            <Text style={{color: C.text, fontSize: 12.5}}>Adapter: {t.adapter}</Text>
-            <Text style={{color: C.text, fontSize: 12.5}}>Render target: {t.width}×{t.height}</Text>
-            <Text style={{color: C.text, fontSize: 12.5}}>Rendering: {t.fps.toFixed(1)} fps (only when something changes)</Text>
-            <Text style={{color: C.text, fontSize: 12.5}}>CPU frame {t.cpuFrameMs.toFixed(2)} ms · GPU frame {t.gpuFrameMs.toFixed(3)} ms</Text>
-            <Text style={{color: C.text, fontSize: 12.5}}>VRAM {t.vramUsedMB} / {t.vramBudgetMB} MB (process budget)</Text>
-            <Text style={{color: C.text, fontSize: 12.5}}>Frames {t.frames} · device recreations {t.deviceRecreations}</Text>
-            <Text style={{color: C.accent, fontSize: 12.5}}>Selected: {sel}</Text>
-          </>) : <Text style={{color: C.faint, fontSize: 12}}>waiting for the native viewport…</Text>}
-          <Text style={{color: C.dim, fontSize: 11, fontWeight: '700', letterSpacing: 1.4, marginTop: 10}}>DXGI ADAPTERS</Text>
-          {adapters.map(a => (
-            <Text key={a.luid} style={{color: a.selected ? C.good : C.dim, fontSize: 12}}>
-              {a.selected ? '● ' : '○ '}{a.name}{a.software ? ' (software, not used)' : ''} · {a.dedicatedVramMB} MB · SM {a.maxShaderModel} · drv {a.driver}
-            </Text>
-          ))}
-          <Text style={{color: C.dim, fontSize: 11, fontWeight: '700', letterSpacing: 1.4, marginTop: 10}}>EVENTS</Text>
-          {log.map((l, i) => <Text key={i} style={{color: C.faint, fontSize: 11.5}}>{l}</Text>)}
-          <Text style={{color: C.faint, fontSize: 11, marginTop: 10}}>Left click select · middle-drag orbit · Shift+middle-drag pan · right-drag pan · wheel zoom · F frame</Text>
+
+        <ScrollView style={{width: panelW, backgroundColor: C.panel, borderLeftWidth: 1, borderLeftColor: C.line}} contentContainerStyle={{padding: 14, gap: 8}}>
+          {sel ? (<>
+            <Section title="Inspector">
+              <TextInput key={sel.id + sel.name} defaultValue={sel.name} onEndEditing={e => { const v = e.nativeEvent.text.trim(); if (v && v !== sel.name) { cmd('scene.node.rename', {id: sel.id, name: v}); } }}
+                style={{height: 30, borderRadius: 8, borderWidth: 1, borderColor: C.line, backgroundColor: '#ffffff08', color: C.text, paddingHorizontal: 10, paddingVertical: 0, fontSize: 13}} />
+              <Row><Chip text={sel.kind} color={C.accent} />{sel.parent ? <Chip text="child" color={C.accent2} /> : null}</Row>
+            </Section>
+            <Section title="Position (m)">
+              <Row>{['X', 'Y', 'Z'].map((ax, i) => (
+                <NumField key={ax} label={ax} color={[C.x, C.y, C.z][i]} value={sel.translation[i]} onCommit={v => { const tr = [...sel.translation]; tr[i] = v; upd({translation: tr}); }} />))}</Row>
+            </Section>
+            <Section title="Rotation (deg, roll/pitch/yaw)">
+              <Row>{['X', 'Y', 'Z'].map((ax, i) => (
+                <NumField key={ax} label={ax} color={[C.x, C.y, C.z][i]} value={rpy[i]} onCommit={v => { const r = [...rpy]; r[i] = v; upd({rpy: r.map(deg2rad)}); }} />))}</Row>
+            </Section>
+            <Section title="Size / scale">
+              <Row>{['X', 'Y', 'Z'].map((ax, i) => (
+                <NumField key={ax} label={ax} color={[C.x, C.y, C.z][i]} value={sel.scale[i]} onCommit={v => { const s = [...sel.scale]; s[i] = Math.max(0.001, v); upd({scale: s}); }} />))}</Row>
+            </Section>
+            <Section title="Material">
+              <Row gap={6}>{swatches.map((s, i) => (
+                <Pressable key={i} onPress={() => cmd('scene.node.material', {id: sel.id, color: s})}
+                  style={{width: 24, height: 24, borderRadius: 7, backgroundColor: hex(s), borderWidth: 2, borderColor: hex(sel.color) === hex(s) ? '#fff' : 'transparent'}} />))}</Row>
+            </Section>
+          </>) : (
+            <Text style={{color: C.faint, fontSize: 12.5, lineHeight: 19}}>Select a node in the outliner or click it in the viewport.{'\n\n'}W/E/R move, rotate, scale · Q select · X world/local · Ctrl+Z / Ctrl+Y undo, redo · Del delete · Ctrl+S save · F frame · Esc cancels a drag.</Text>
+          )}
+          <Section title="Native telemetry">
+            {t ? (<>
+              <Text style={{color: C.text, fontSize: 12}}>{t.adapter}</Text>
+              <Text style={{color: C.dim, fontSize: 11.5}}>{t.width}×{t.height} · {t.fps.toFixed(0)} fps (on demand) · CPU {t.cpuFrameMs.toFixed(2)} ms · GPU {t.gpuFrameMs.toFixed(3)} ms</Text>
+              <Text style={{color: C.dim, fontSize: 11.5}}>VRAM {t.vramUsedMB}/{t.vramBudgetMB} MB · objects {t.objects} · frames {t.frames}</Text>
+              <Text style={{color: C.dim, fontSize: 11.5}}>device recreations {t.deviceRecreations}</Text>
+            </>) : <Text style={{color: C.faint, fontSize: 12}}>waiting for the native viewport…</Text>}
+            {adapters.map(x => <Text key={x.luid} style={{color: x.selected ? C.good : C.faint, fontSize: 11}}>{x.selected ? '● ' : '○ '}{x.name}{x.software ? ' (software, unused)' : ''}</Text>)}
+          </Section>
+          <Section title="Messages">
+            {log.map((l, i) => <Text key={i} style={{color: C.faint, fontSize: 11.5}}>{l}</Text>)}
+          </Section>
         </ScrollView>
       </View>
     </View>

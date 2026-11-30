@@ -38,7 +38,9 @@ MeshP VSMesh(MeshV i) {
   float4 w = mul(float4(i.p, 1), model);
   o.pos = mul(w, vp);
   o.wp = w.xyz;
-  o.n = normalize(mul(i.n, (float3x3)model));
+  // exact inverse-transpose for rotation*non-uniform-scale (rows of the upper 3x3 are scale_i * rotated axis_i)
+  float3 r0 = model[0].xyz, r1 = model[1].xyz, r2 = model[2].xyz;
+  o.n = normalize(i.n.x * r0 / max(dot(r0, r0), 1e-8) + i.n.y * r1 / max(dot(r1, r1), 1e-8) + i.n.z * r2 / max(dot(r2, r2), 1e-8));
   return o;
 }
 float4 PSMesh(MeshP i) : SV_TARGET {
@@ -96,10 +98,7 @@ struct MeshV {
   float p[3];
   float n[3];
 };
-struct LineV {
-  float p[3];
-  float c[4];
-};
+using LineV = LineVertex;
 
 HRESULT Check(HRESULT hr, std::string* err, const char* what) {
   if (FAILED(hr) && err) {
@@ -260,6 +259,9 @@ void Renderer::Shutdown() {
   dsvHeap_.Reset();
   psoMesh_.Reset(); psoLine_.Reset(); psoBg_.Reset(); rootSig_.Reset();
   vbCube_.Reset(); ibCube_.Reset(); vbEdges_.Reset(); vbGrid_.Reset();
+  vbCyl_.Reset(); ibCyl_.Reset(); vbSph_.Reset(); ibSph_.Reset(); vbAxes_.Reset(); psoOverlay_.Reset();
+  for (auto& d : dyn_) d.Reset();
+  for (auto& p : dynPtr_) p = nullptr;
   queryHeap_.Reset(); queryReadback_.Reset(); readback_.Reset();
   swap_.Reset();
   list_.Reset();
@@ -444,6 +446,8 @@ bool Renderer::CreateGpuResources(std::string* error) {
   pd.BlendState.RenderTarget[0] = rb;
   pd.DepthStencilState = {TRUE, D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_COMPARISON_FUNC_LESS_EQUAL, FALSE, 0, 0, {}, {}};
   if (Check(device_->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoLine_)), error, "PSO line") < 0) return false;
+  pd.DepthStencilState = {FALSE, D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_COMPARISON_FUNC_ALWAYS, FALSE, 0, 0, {}, {}};  // gizmo overlay: always on top
+  if (Check(device_->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoOverlay_)), error, "PSO overlay") < 0) return false;
 
   pd.InputLayout = {nullptr, 0};
   pd.VS = {vsBg->GetBufferPointer(), vsBg->GetBufferSize()};
@@ -482,6 +486,81 @@ bool Renderer::CreateGpuResources(std::string* error) {
         e.push_back({{b[0], b[1], b[2]}, {c[0], c[1], c[2], c[3]}});
       }
   vbEdges_ = UploadBuffer(device_.Get(), e.data(), e.size() * sizeof(LineV));
+
+  // cylinder (Z axis, radius 0.5, height 1) and sphere (radius 0.5) share the MeshV layout with the cube
+  auto upload = [&](std::vector<MeshV>& vv, std::vector<uint16_t>& ii, ComPtr<ID3D12Resource>& vb, ComPtr<ID3D12Resource>& ib, uint32_t* n) {
+    vb = UploadBuffer(device_.Get(), vv.data(), vv.size() * sizeof(MeshV));
+    ib = UploadBuffer(device_.Get(), ii.data(), ii.size() * 2);
+    *n = (uint32_t)ii.size();
+  };
+  {
+    std::vector<MeshV> cv;
+    std::vector<uint16_t> ci;
+    const int seg = 40;
+    for (int s = 0; s <= seg; ++s) {
+      float a = 6.2831853f * (float)s / (float)seg, cx = cosf(a), sy = sinf(a);
+      cv.push_back({{0.5f * cx, 0.5f * sy, -0.5f}, {cx, sy, 0}});
+      cv.push_back({{0.5f * cx, 0.5f * sy, 0.5f}, {cx, sy, 0}});
+    }
+    for (int s = 0; s < seg; ++s) {
+      uint16_t i = (uint16_t)(s * 2);
+      for (int k : {0, 2, 1, 1, 2, 3}) ci.push_back((uint16_t)(i + k));
+    }
+    for (float z : {0.5f, -0.5f}) {
+      uint16_t c0 = (uint16_t)cv.size();
+      cv.push_back({{0, 0, z}, {0, 0, z > 0 ? 1.f : -1.f}});
+      for (int s = 0; s <= seg; ++s) {
+        float a = 6.2831853f * (float)s / (float)seg;
+        cv.push_back({{0.5f * cosf(a), 0.5f * sinf(a), z}, {0, 0, z > 0 ? 1.f : -1.f}});
+      }
+      for (int s = 0; s < seg; ++s) {
+        if (z > 0) { ci.push_back(c0); ci.push_back((uint16_t)(c0 + 1 + s)); ci.push_back((uint16_t)(c0 + 2 + s)); }
+        else { ci.push_back(c0); ci.push_back((uint16_t)(c0 + 2 + s)); ci.push_back((uint16_t)(c0 + 1 + s)); }
+      }
+    }
+    upload(cv, ci, vbCyl_, ibCyl_, &cylIdx_);
+    std::vector<MeshV> sv;
+    std::vector<uint16_t> si;
+    const int sg = 32, rg = 16;
+    for (int r = 0; r <= rg; ++r) {
+      float th = 3.14159265f * (float)r / (float)rg;
+      for (int s = 0; s <= sg; ++s) {
+        float ph = 6.2831853f * (float)s / (float)sg;
+        float nx = sinf(th) * cosf(ph), ny = sinf(th) * sinf(ph), nz = cosf(th);
+        sv.push_back({{nx * 0.5f, ny * 0.5f, nz * 0.5f}, {nx, ny, nz}});
+      }
+    }
+    for (int r = 0; r < rg; ++r)
+      for (int s = 0; s < sg; ++s) {
+        uint16_t a = (uint16_t)(r * (sg + 1) + s), b = (uint16_t)(a + sg + 1);
+        si.push_back(a); si.push_back((uint16_t)(a + 1)); si.push_back(b);
+        si.push_back((uint16_t)(a + 1)); si.push_back((uint16_t)(b + 1)); si.push_back(b);
+      }
+    upload(sv, si, vbSph_, ibSph_, &sphIdx_);
+  }
+  {
+    // frame glyph: three short coloured axes (kind "frame" has no solid geometry)
+    std::vector<LineV> ax = {{{0, 0, 0}, {0.95f, 0.30f, 0.35f, 1}}, {{0.3f, 0, 0}, {0.95f, 0.30f, 0.35f, 1}},
+                             {{0, 0, 0}, {0.35f, 0.90f, 0.45f, 1}}, {{0, 0.3f, 0}, {0.35f, 0.90f, 0.45f, 1}},
+                             {{0, 0, 0}, {0.35f, 0.55f, 1.0f, 1}},  {{0, 0, 0.3f}, {0.35f, 0.55f, 1.0f, 1}}};
+    vbAxes_ = UploadBuffer(device_.Get(), ax.data(), ax.size() * sizeof(LineV));
+  }
+  // per-frame dynamic line buffers (gizmo overlay), persistently mapped upload heaps
+  for (uint32_t i = 0; i < kFrames; ++i) {
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD};
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = kDynVerts * sizeof(LineV);
+    rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&dyn_[i])))) {
+      if (error) *error = "dynamic buffer creation failed";
+      return false;
+    }
+    D3D12_RANGE none{0, 0};
+    dyn_[i]->Map(0, &none, (void**)&dynPtr_[i]);
+  }
 
   std::vector<LineV> g;
   const int half = 30;
@@ -597,30 +676,64 @@ void Renderer::Record(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE
   push(XMMatrixIdentity(), {1, 1, 1, 1}, 0);
   cl->DrawInstanced(gridVerts_, 1, 0, 0);
 
-  // solids
+  // solids (box / cylinder / sphere share one pipeline; "frame" is drawn as axes below)
   cl->SetPipelineState(psoMesh_.Get());
   cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-  D3D12_VERTEX_BUFFER_VIEW mv{vbCube_->GetGPUVirtualAddress(), 24 * (UINT)sizeof(MeshV), sizeof(MeshV)};
-  D3D12_INDEX_BUFFER_VIEW iv{ibCube_->GetGPUVirtualAddress(), 36 * 2, DXGI_FORMAT_R16_UINT};
-  cl->IASetVertexBuffers(0, 1, &mv);
-  cl->IASetIndexBuffer(&iv);
+  auto modelOf = [](const SceneObject& o, bool withScale) {
+    XMMATRIX s = withScale ? XMMatrixScaling(o.size.x, o.size.y, o.size.z) : XMMatrixIdentity();
+    return s * XMMatrixRotationQuaternion(XMLoadFloat4(&o.rotation)) * XMMatrixTranslation(o.position.x, o.position.y, o.position.z);
+  };
+  struct Geo { ID3D12Resource* vb; ID3D12Resource* ib; uint32_t vbytes, n; };
+  const Geo geos[3] = {{vbCube_.Get(), ibCube_.Get(), 24 * (UINT)sizeof(MeshV), 36}, {vbCyl_.Get(), ibCyl_.Get(), 0, cylIdx_}, {vbSph_.Get(), ibSph_.Get(), 0, sphIdx_}};
   for (const auto& o : objects_) {
-    XMMATRIX m = XMMatrixScaling(o.size.x, o.size.y, o.size.z) * XMMatrixTranslation(o.position.x, o.position.y, o.position.z);
-    push(m, {o.color.x, o.color.y, o.color.z, 1}, o.id == selected_ ? 1.f : 0.f);
-    cl->DrawIndexedInstanced(36, 1, 0, 0, 0);
+    if (o.shape == Shape::Frame) continue;
+    const Geo& g = geos[(int)o.shape];
+    D3D12_VERTEX_BUFFER_VIEW mv{g.vb->GetGPUVirtualAddress(), (UINT)g.vb->GetDesc().Width, sizeof(MeshV)};
+    D3D12_INDEX_BUFFER_VIEW iv{g.ib->GetGPUVirtualAddress(), g.n * 2, DXGI_FORMAT_R16_UINT};
+    cl->IASetVertexBuffers(0, 1, &mv);
+    cl->IASetIndexBuffer(&iv);
+    push(modelOf(o, true), {o.color.x, o.color.y, o.color.z, 1}, o.id == selected_ ? 1.f : 0.f);
+    cl->DrawIndexedInstanced(g.n, 1, 0, 0, 0);
   }
 
-  // selection outline (edge lines, own pass over the selected solid)
+  // frames (no geometry): small RGB axes, depth tested
+  cl->SetPipelineState(psoLine_.Get());
+  cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+  {
+    D3D12_VERTEX_BUFFER_VIEW av{vbAxes_->GetGPUVirtualAddress(), 6 * (UINT)sizeof(LineV), sizeof(LineV)};
+    cl->IASetVertexBuffers(0, 1, &av);
+    for (const auto& o : objects_) {
+      if (o.shape != Shape::Frame) continue;
+      push(modelOf(o, false), o.id == selected_ ? XMFLOAT4{1, 1, 1, 1} : XMFLOAT4{0.8f, 0.8f, 0.8f, 1}, 0);
+      cl->DrawInstanced(6, 1, 0, 0);
+    }
+  }
+
+  // selection outline: bounds edges of the selected object
   if (selected_) {
-    cl->SetPipelineState(psoLine_.Get());
-    cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
     D3D12_VERTEX_BUFFER_VIEW ev{vbEdges_->GetGPUVirtualAddress(), 24 * (UINT)sizeof(LineV), sizeof(LineV)};
     cl->IASetVertexBuffers(0, 1, &ev);
     for (const auto& o : objects_) {
       if (o.id != selected_) continue;
-      XMMATRIX m = XMMatrixScaling(o.size.x * 1.004f, o.size.y * 1.004f, o.size.z * 1.004f) * XMMatrixTranslation(o.position.x, o.position.y, o.position.z);
-      push(m, {1, 1, 1, 1}, 0);
+      SceneObject b = o;
+      if (o.shape == Shape::Frame) b.size = {0.3f, 0.3f, 0.3f};
+      b.size = {b.size.x * 1.004f, b.size.y * 1.004f, b.size.z * 1.004f};
+      push(modelOf(b, true), {1, 1, 1, 1}, 0);
       cl->DrawInstanced(24, 1, 0, 0);
+    }
+  }
+
+  // gizmo overlay (always on top)
+  if (gizmoMode_ != GizmoMode::None && selected_) {
+    std::vector<LineV> gl;
+    BuildGizmoLines(&gl);
+    if (!gl.empty() && gl.size() <= kDynVerts) {
+      memcpy(dynPtr_[curSlot_], gl.data(), gl.size() * sizeof(LineV));
+      cl->SetPipelineState(psoOverlay_.Get());
+      D3D12_VERTEX_BUFFER_VIEW dv{dyn_[curSlot_]->GetGPUVirtualAddress(), (UINT)(gl.size() * sizeof(LineV)), sizeof(LineV)};
+      cl->IASetVertexBuffers(0, 1, &dv);
+      push(XMMatrixIdentity(), {1, 1, 1, 1}, 0);
+      cl->DrawInstanced((UINT)gl.size(), 1, 0, 0);
     }
   }
 }
@@ -632,6 +745,7 @@ void Renderer::RenderFrame() {
   const auto t0 = std::chrono::steady_clock::now();
   uint32_t fi = opt_.composition ? swap_->GetCurrentBackBufferIndex() : 0;
   uint32_t slot = frameIndex_ % kFrames;
+  curSlot_ = slot;
 
   if (fence_->GetCompletedValue() < frameFence_[slot]) {
     fence_->SetEventOnCompletion(frameFence_[slot], fenceEvent_);
@@ -786,21 +900,27 @@ bool Renderer::Project(const XMFLOAT3& w, float* px, float* py) const {
   return true;
 }
 
-uint32_t Renderer::Pick(float px, float py) const {
+void Renderer::Ray(float px, float py, XMVECTOR* o, XMVECTOR* d) const {
   XMMATRIX inv = XMMatrixInverse(nullptr, ViewProj());
   float nx = 2.f * px / (float)width_ - 1.f, ny = 1.f - 2.f * py / (float)height_;
   XMVECTOR a = XMVector3TransformCoord(XMVectorSet(nx, ny, 0, 1), inv), b = XMVector3TransformCoord(XMVectorSet(nx, ny, 1, 1), inv);
-  XMVECTOR d = XMVector3Normalize(b - a);
+  *o = a;
+  *d = XMVector3Normalize(b - a);
+}
+
+uint32_t Renderer::Pick(float px, float py) const {
+  XMVECTOR a, d;
+  Ray(px, py, &a, &d);
   uint32_t best = 0;
   float bestT = 1e30f;
   for (const auto& o : objects_) {
-    XMVECTOR lo = a - XMLoadFloat3(&o.position);
-    float ox[3], dd[3], half[3] = {o.size.x / 2, o.size.y / 2, o.size.z / 2};
+    XMVECTOR qi = XMQuaternionConjugate(XMQuaternionNormalize(XMLoadFloat4(&o.rotation)));
+    XMVECTOR lo = XMVector3Rotate(a - XMLoadFloat3(&o.position), qi), ld = XMVector3Rotate(d, qi);
     XMFLOAT3 l, dv;
     XMStoreFloat3(&l, lo);
-    XMStoreFloat3(&dv, d);
-    ox[0] = l.x; ox[1] = l.y; ox[2] = l.z;
-    dd[0] = dv.x; dd[1] = dv.y; dd[2] = dv.z;
+    XMStoreFloat3(&dv, ld);
+    const float ox[3] = {l.x, l.y, l.z}, dd[3] = {dv.x, dv.y, dv.z};
+    const float half[3] = {o.shape == Shape::Frame ? 0.15f : o.size.x / 2, o.shape == Shape::Frame ? 0.15f : o.size.y / 2, o.shape == Shape::Frame ? 0.15f : o.size.z / 2};
     float t0 = 0, t1 = 1e30f;
     bool ok = true;
     for (int k = 0; k < 3 && ok; ++k) {
@@ -812,9 +932,231 @@ uint32_t Renderer::Pick(float px, float py) const {
         t1 = std::min(t1, std::max(s1, s2));
       }
     }
-    if (ok && t0 <= t1 && t0 < bestT) { bestT = t0; best = o.id; }
+    if (ok && t0 <= t1 && t0 < bestT) { bestT = t0; best = o.id; }  // bounds-based pick (exact tessellated picking comes with meshes)
   }
   return best;
+}
+
+// ---------------------------------------------------------------- transform gizmo
+namespace {
+constexpr float kPi = 3.14159265358979f;
+float SegDist(float px, float py, float ax, float ay, float bx, float by) {
+  float vx = bx - ax, vy = by - ay, wx = px - ax, wy = py - ay;
+  float len2 = vx * vx + vy * vy;
+  float t = len2 > 1e-6f ? std::clamp((wx * vx + wy * vy) / len2, 0.f, 1.f) : 0.f;
+  float dx = px - (ax + t * vx), dy = py - (ay + t * vy);
+  return sqrtf(dx * dx + dy * dy);
+}
+/// Parameter along line (p0 + s*dir) closest to the ray (ro + u*rd); dir and rd are unit vectors.
+float LineParam(XMVECTOR p0, XMVECTOR dir, XMVECTOR ro, XMVECTOR rd) {
+  XMVECTOR w0 = p0 - ro;
+  float b = XMVectorGetX(XMVector3Dot(dir, rd)), d = XMVectorGetX(XMVector3Dot(dir, w0)), e = XMVectorGetX(XMVector3Dot(rd, w0));
+  float den = 1.f - b * b;
+  return fabsf(den) < 1e-6f ? 0.f : (b * e - d) / den;
+}
+void RingBasis(XMVECTOR n, XMVECTOR* b1, XMVECTOR* b2) {
+  XMVECTOR ref = fabsf(XMVectorGetZ(n)) < 0.9f ? XMVectorSet(0, 0, 1, 0) : XMVectorSet(1, 0, 0, 0);
+  *b1 = XMVector3Normalize(XMVector3Cross(n, ref));
+  *b2 = XMVector3Cross(n, *b1);
+}
+}  // namespace
+
+float Renderer::GizmoLength() const { return cam_.distance * 0.18f; }
+
+void Renderer::GizmoAxes(const SceneObject& o, XMVECTOR ax[3]) const {
+  const bool local = gizmoLocal_ || gizmoMode_ == GizmoMode::Scale;  // scale always acts on the object's own axes
+  XMVECTOR q = local ? XMQuaternionNormalize(XMLoadFloat4(&o.rotation)) : XMQuaternionIdentity();
+  ax[0] = XMVector3Rotate(XMVectorSet(1, 0, 0, 0), q);
+  ax[1] = XMVector3Rotate(XMVectorSet(0, 1, 0, 0), q);
+  ax[2] = XMVector3Rotate(XMVectorSet(0, 0, 1, 0), q);
+}
+
+void Renderer::BuildGizmoLines(std::vector<LineV>* out) const {
+  const SceneObject* o = nullptr;
+  for (auto& x : objects_) if (x.id == selected_) o = &x;
+  if (!o) return;
+  const float L = GizmoLength();
+  XMVECTOR c = XMLoadFloat3(&o->position), ax[3];
+  GizmoAxes(*o, ax);
+  const float cols[3][3] = {{0.95f, 0.30f, 0.35f}, {0.35f, 0.90f, 0.45f}, {0.35f, 0.55f, 1.0f}};
+  auto line = [&](XMVECTOR a, XMVECTOR b, const float* col) {
+    XMFLOAT3 pa, pb;
+    XMStoreFloat3(&pa, a);
+    XMStoreFloat3(&pb, b);
+    out->push_back({{pa.x, pa.y, pa.z}, {col[0], col[1], col[2], 1}});
+    out->push_back({{pb.x, pb.y, pb.z}, {col[0], col[1], col[2], 1}});
+  };
+  for (int i = 0; i < 3; ++i) {
+    float col[3] = {cols[i][0], cols[i][1], cols[i][2]};
+    if (gizmo_.active && gizmo_.axis == i) { col[0] = 1.f; col[1] = 0.85f; col[2] = 0.2f; }
+    XMVECTOR b1, b2;
+    RingBasis(ax[i], &b1, &b2);
+    if (gizmoMode_ == GizmoMode::Translate) {
+      XMVECTOR tip = c + ax[i] * L;
+      line(c, tip, col);
+      for (XMVECTOR p : {b1, b2, -b1, -b2}) line(tip, tip - ax[i] * (L * 0.16f) + p * (L * 0.05f), col);
+    } else if (gizmoMode_ == GizmoMode::Scale) {
+      XMVECTOR tip = c + ax[i] * L;
+      line(c, tip, col);
+      const float h = L * 0.05f;  // cube handle at the tip
+      for (int a = 0; a < 8; ++a)
+        for (int bit : {1, 2, 4})
+          if (!(a & bit)) {
+            auto corner = [&](int k) { return tip + b1 * ((k & 1) ? h : -h) + b2 * ((k & 2) ? h : -h) + ax[i] * ((k & 4) ? h : -h); };
+            line(corner(a), corner(a | bit), col);
+          }
+    } else if (gizmoMode_ == GizmoMode::Rotate) {
+      const int seg = 64;
+      XMVECTOR prev = c + b1 * (L * 0.9f);
+      for (int s = 1; s <= seg; ++s) {
+        float a = 2.f * kPi * (float)s / (float)seg;
+        XMVECTOR cur = c + (b1 * cosf(a) + b2 * sinf(a)) * (L * 0.9f);
+        line(prev, cur, col);
+        prev = cur;
+      }
+    }
+  }
+}
+
+bool Renderer::GizmoRingPixel(int axis, float angle, float* px, float* py) const {
+  const SceneObject* o = nullptr;
+  for (auto& x : objects_) if (x.id == selected_) o = &x;
+  if (!o) return false;
+  XMVECTOR ax[3], b1, b2;
+  GizmoAxes(*o, ax);
+  RingBasis(ax[axis], &b1, &b2);
+  XMFLOAT3 w;
+  XMStoreFloat3(&w, XMLoadFloat3(&o->position) + (b1 * cosf(angle) + b2 * sinf(angle)) * (GizmoLength() * 0.9f));
+  return Project(w, px, py);
+}
+
+bool Renderer::GizmoHandlePixel(int axis, float* px, float* py) const {
+  if (gizmoMode_ == GizmoMode::Rotate) return GizmoRingPixel(axis, 0.f, px, py);
+  const SceneObject* o = nullptr;
+  for (auto& x : objects_) if (x.id == selected_) o = &x;
+  if (!o) return false;
+  XMVECTOR ax[3];
+  GizmoAxes(*o, ax);
+  XMFLOAT3 w;
+  XMStoreFloat3(&w, XMLoadFloat3(&o->position) + ax[axis] * (GizmoLength() * 0.7f));
+  return Project(w, px, py);
+}
+
+bool Renderer::GizmoBegin(float px, float py) {
+  if (gizmoMode_ == GizmoMode::None || !selected_ || gizmo_.active) return false;
+  SceneObject* o = nullptr;
+  for (auto& x : objects_) if (x.id == selected_) o = &x;
+  if (!o) return false;
+  const float L = GizmoLength();
+  XMVECTOR c = XMLoadFloat3(&o->position), ax[3];
+  GizmoAxes(*o, ax);
+  int best = -1;
+  float bestD = 12.f;  // pixels
+  for (int i = 0; i < 3; ++i) {
+    float d = 1e9f;
+    if (gizmoMode_ == GizmoMode::Rotate) {
+      XMVECTOR b1, b2;
+      RingBasis(ax[i], &b1, &b2);
+      float lx = 0, ly = 0, cx, cy;
+      bool have = false;
+      for (int s = 0; s <= 64; ++s) {
+        float a = 2.f * kPi * (float)s / 64.f;
+        XMFLOAT3 w;
+        XMStoreFloat3(&w, c + (b1 * cosf(a) + b2 * sinf(a)) * (L * 0.9f));
+        if (!Project(w, &cx, &cy)) { have = false; continue; }
+        if (have) d = std::min(d, SegDist(px, py, lx, ly, cx, cy));
+        lx = cx; ly = cy; have = true;
+      }
+    } else {
+      XMFLOAT3 a, b;
+      XMStoreFloat3(&a, c);
+      XMStoreFloat3(&b, c + ax[i] * L);
+      float ax2, ay2, bx2, by2;
+      if (Project(a, &ax2, &ay2) && Project(b, &bx2, &by2)) d = SegDist(px, py, ax2, ay2, bx2, by2);
+    }
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  if (best < 0) return false;
+  XMVECTOR ro, rd;
+  Ray(px, py, &ro, &rd);
+  gizmo_ = {};
+  gizmo_.active = true;
+  gizmo_.axis = best;
+  gizmo_.mode = gizmoMode_;
+  gizmo_.id = o->id;
+  gizmo_.pos0 = o->position;
+  gizmo_.rot0 = o->rotation;
+  gizmo_.size0 = o->size;
+  XMStoreFloat3(&gizmo_.dir, ax[best]);
+  if (gizmoMode_ == GizmoMode::Rotate) {
+    XMVECTOR n = ax[best], b1, b2;
+    RingBasis(n, &b1, &b2);
+    float den = XMVectorGetX(XMVector3Dot(rd, n));
+    if (fabsf(den) < 1e-6f) { gizmo_.active = false; return false; }
+    float t = XMVectorGetX(XMVector3Dot(c - ro, n)) / den;
+    XMVECTOR v = ro + rd * t - c;
+    gizmo_.t0 = atan2f(XMVectorGetX(XMVector3Dot(v, b2)), XMVectorGetX(XMVector3Dot(v, b1)));
+  } else {
+    gizmo_.t0 = LineParam(c, ax[best], ro, rd);
+  }
+  return true;
+}
+
+void Renderer::GizmoUpdate(float px, float py) {
+  if (!gizmo_.active) return;
+  SceneObject* o = nullptr;
+  for (auto& x : objects_) if (x.id == gizmo_.id) o = &x;
+  if (!o) { gizmo_.active = false; return; }
+  XMVECTOR ro, rd, c = XMLoadFloat3(&gizmo_.pos0), dir = XMLoadFloat3(&gizmo_.dir);
+  Ray(px, py, &ro, &rd);
+  if (gizmo_.mode == GizmoMode::Translate) {
+    float delta = LineParam(c, dir, ro, rd) - gizmo_.t0;
+    if (snapTranslate > 0) delta = roundf(delta / snapTranslate) * snapTranslate;
+    XMStoreFloat3(&o->position, c + dir * delta);
+  } else if (gizmo_.mode == GizmoMode::Scale) {
+    float s = LineParam(c, dir, ro, rd);
+    float f = fabsf(gizmo_.t0) > 1e-4f ? std::max(0.02f, s / gizmo_.t0) : 1.f;
+    float* sz[3] = {&o->size.x, &o->size.y, &o->size.z};
+    const float s0[3] = {gizmo_.size0.x, gizmo_.size0.y, gizmo_.size0.z};
+    float v = s0[gizmo_.axis] * f;
+    if (snapScale > 0) v = std::max(snapScale, roundf(v / snapScale) * snapScale);
+    *sz[gizmo_.axis] = std::max(0.001f, v);
+  } else if (gizmo_.mode == GizmoMode::Rotate) {
+    XMVECTOR b1, b2;
+    RingBasis(dir, &b1, &b2);
+    float den = XMVectorGetX(XMVector3Dot(rd, dir));
+    if (fabsf(den) < 1e-6f) return;
+    float t = XMVectorGetX(XMVector3Dot(c - ro, dir)) / den;
+    XMVECTOR v = ro + rd * t - c;
+    float ang = atan2f(XMVectorGetX(XMVector3Dot(v, b2)), XMVectorGetX(XMVector3Dot(v, b1)));
+    float delta = ang - gizmo_.t0;
+    while (delta > kPi) delta -= 2.f * kPi;
+    while (delta < -kPi) delta += 2.f * kPi;
+    if (snapAngleDeg > 0) { float st = snapAngleDeg * kPi / 180.f; delta = roundf(delta / st) * st; }
+    XMVECTOR q = XMQuaternionMultiply(XMQuaternionNormalize(XMLoadFloat4(&gizmo_.rot0)), XMQuaternionRotationAxis(dir, delta));  // world-axis rotation after the old one
+    XMStoreFloat4(&o->rotation, XMQuaternionNormalize(q));
+    gizmo_.lastAngle = delta;
+  }
+}
+
+bool Renderer::GizmoEnd() {
+  if (!gizmo_.active) return false;
+  gizmo_.active = false;
+  SceneObject* o = nullptr;
+  for (auto& x : objects_) if (x.id == gizmo_.id) o = &x;
+  if (!o) return false;
+  const bool changed = !(o->position.x == gizmo_.pos0.x && o->position.y == gizmo_.pos0.y && o->position.z == gizmo_.pos0.z && o->size.x == gizmo_.size0.x &&
+                         o->size.y == gizmo_.size0.y && o->size.z == gizmo_.size0.z && o->rotation.x == gizmo_.rot0.x && o->rotation.y == gizmo_.rot0.y &&
+                         o->rotation.z == gizmo_.rot0.z && o->rotation.w == gizmo_.rot0.w);
+  if (changed && onGizmoCommit) onGizmoCommit(GizmoResult{o->id, o->position, o->rotation, o->size, gizmo_.mode});
+  return changed;
+}
+
+void Renderer::GizmoCancel() {
+  if (!gizmo_.active) return;
+  gizmo_.active = false;
+  for (auto& x : objects_)
+    if (x.id == gizmo_.id) { x.position = gizmo_.pos0; x.rotation = gizmo_.rot0; x.size = gizmo_.size0; }
 }
 
 // ---------------------------------------------------------------- readback (offscreen tests)

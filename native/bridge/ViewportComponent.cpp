@@ -18,6 +18,8 @@
 #include "NativeModules.h"
 #include "../renderer/d3d12/Renderer.h"
 #include "../renderer/d3d12/D3D11Interop.h"
+#include "DocumentBridge.h"
+#include "SceneBuild.h"
 #include <winrt/Microsoft.Graphics.DirectX.h>
 
 namespace rn = winrt::Microsoft::ReactNative;
@@ -59,6 +61,7 @@ void ProbeLog(const char* fmt, ...) {
 }
 
 using render::Renderer;
+using core::Json;
 
 // ---------------------------------------------------------------- JS event channel
 std::mutex g_ctxMutex;
@@ -68,6 +71,23 @@ void EmitToJs(const std::string& json) {
   std::lock_guard lock(g_ctxMutex);
   if (g_context) g_context.EmitJSEvent(L"RCTDeviceEventEmitter", L"anishapeViewport", std::wstring(winrt::to_hstring(json)));
 }
+
+void EmitDoc(const std::string& json) {
+  std::lock_guard lock(g_ctxMutex);
+  if (g_context) g_context.EmitJSEvent(L"RCTDeviceEventEmitter", L"anishapeDocument", std::wstring(winrt::to_hstring(json)));
+}
+
+// Document commands issued from native input (UI thread). All go through the same versioned command API as scripts.
+core::Response DocRun(const char* type, Json payload = Json::MakeObject(), bool needsRevision = false) {
+  core::Request rq;
+  rq.requestId = "native-input";
+  rq.type = type;
+  rq.payload = std::move(payload);
+  if (needsRevision) rq.expectedRevision = (int64_t)Doc().Revision();
+  return Doc().Execute(rq);
+}
+
+void EmitSelection(const std::string& viewportId, uint32_t id);
 
 // ---------------------------------------------------------------- viewport host (owns the render thread)
 // Presentation: D3D12 renders into a shared texture; the render thread copies it into a Microsoft.UI.Composition
@@ -105,6 +125,15 @@ class ViewportHost : public std::enable_shared_from_this<ViewportHost> {
     Invalidate();
   }
   float Scale() { std::lock_guard l(mu_); return scale_; }
+  void BeginDrag() { dragRev_ = Doc().Revision(); }
+  /// Render thread: select the document node behind a pick (0 = clear). Selection lives in the document service.
+  void SelectRuntime(uint32_t id) {
+    const std::string uuid = bridge::UuidOf(id);
+    Json ids = Json::MakeArray();
+    if (!uuid.empty()) ids.Push(uuid);
+    DocRun("scene.select", Json::MakeObject().Set("ids", std::move(ids)));
+    EmitSelection(Id(), id);
+  }
 
   void Post(std::function<void(Renderer&)> op) {
     { std::lock_guard l(mu_); ops_.push_back(std::move(op)); }
@@ -169,6 +198,46 @@ class ViewportHost : public std::enable_shared_from_this<ViewportHost> {
   }
 
  private:
+  /// Render thread: rebuild the renderer scene from the newest immutable document snapshot when the revision or selection changed.
+  void SyncScene(Renderer& r, std::string* key) {
+    if (r.GizmoActive()) return;  // never replace the object being dragged
+    const uint64_t rev = Doc().Revision();
+    const auto sel = Doc().Selection();
+    std::string k = std::to_string(rev) + "|";
+    for (auto& x : sel) k += x + ",";
+    if (forceSync_.exchange(false)) key->clear();
+    if (k == *key) return;
+    *key = k;
+    auto snap = Doc().Snapshot();
+    r.SetScene(bridge::BuildScene(*snap));
+    r.Select(sel.empty() ? 0 : bridge::RuntimeId(sel[0]));
+    dirty_ = true;
+  }
+
+  /// Render thread: one gizmo drag => ONE scene.node.transform command (one undo step).
+  void CommitGizmo(const render::GizmoResult& g) {
+    const std::string uuid = bridge::UuidOf(g.id);
+    auto snap = Doc().Snapshot();
+    const core::Node* n = snap->Find(uuid);
+    forceSync_ = true;  // reconcile the preview with whatever the document ends up as
+    if (!n) return;
+    core::Transform world{{g.position.x, g.position.y, g.position.z}, core::Normalized({g.rotation.x, g.rotation.y, g.rotation.z, g.rotation.w})};
+    core::Transform local = bridge::LocalFromWorld(*snap, n->parent, world);
+    Json p = Json::MakeObject();
+    p.Set("id", uuid);
+    auto v3 = [](double x, double y, double z) { return Json(Json::Array{x, y, z}); };
+    if (g.mode == render::GizmoMode::Translate) p.Set("translation", v3(local.t.x, local.t.y, local.t.z));
+    else if (g.mode == render::GizmoMode::Rotate) p.Set("rotation", Json(Json::Array{local.q.x, local.q.y, local.q.z, local.q.w}));
+    else p.Set("scale", v3(g.size.x, g.size.y, g.size.z));
+    core::Request rq;
+    rq.requestId = "gizmo";
+    rq.type = "scene.node.transform";
+    rq.payload = std::move(p);
+    rq.expectedRevision = (int64_t)dragRev_;
+    auto resp = Doc().Execute(rq);
+    if (!resp.ok) EmitDoc(Json::MakeObject().Set("type", "commandRejected").Set("code", resp.errorCode).Set("message", resp.errorMessage).Dump());
+  }
+
   void PostBind() {
     std::weak_ptr<ViewportHost> weak = shared_from_this();
     ui_.TryEnqueue([weak] { if (auto s = weak.lock()) s->BindSurface(); });
@@ -211,6 +280,9 @@ class ViewportHost : public std::enable_shared_from_this<ViewportHost> {
       EmitToJs("{\"type\":\"error\",\"message\":\"" + err + "\"}");
       return;
     }
+    r.SetScene({});  // the document, not the renderer, owns scene content
+    r.onGizmoCommit = [this](const render::GizmoResult& g) { CommitGizmo(g); };
+    std::string syncKey;
     uint32_t lastRecreations = 0;
     auto retarget = [&] {
       std::string e;
@@ -254,6 +326,7 @@ class ViewportHost : public std::enable_shared_from_this<ViewportHost> {
       }
       if (pw != r.Width() || ph != r.Height()) { r.Resize(pw, ph); dirty_ = true; }
       for (auto& op : ops) op(r);
+      SyncScene(r, &syncKey);
       if (dirty_.exchange(false)) {
         const auto t0 = clock::now();
         r.RenderFrame();
@@ -276,8 +349,11 @@ class ViewportHost : public std::enable_shared_from_this<ViewportHost> {
                  t.adapter.c_str(), t.width, t.height, fps, t.cpuFrameMs, t.gpuFrameMs, (unsigned long long)(t.vramLocalUsed >> 20),
                  (unsigned long long)(t.vramLocalBudget >> 20), (unsigned long long)t.frames, t.deviceRecreations, r.Selected(),
                  r.Camera().orthographic ? "true" : "false");
+        std::string tj = buf;
+        tj.pop_back();
+        tj += R"(,"objects":)" + std::to_string(r.Scene().size()) + R"(,"docRevision":)" + std::to_string(Doc().Revision()) + R"(,"gizmo":)" + std::to_string((int)r.GetGizmoMode()) + "}";
         std::lock_guard l(mu_);
-        telemetryJson_ = buf;
+        telemetryJson_ = tj;
       }
     }
     r.onTargetRecreated = nullptr;
@@ -294,7 +370,8 @@ class ViewportHost : public std::enable_shared_from_this<ViewportHost> {
   uint32_t boundGen_ = 0;  // UI thread only
   std::thread thread_;
   HANDLE wake_ = nullptr;
-  std::atomic<bool> stop_{false}, dirty_{false}, sizeValid_{false};
+  std::atomic<bool> stop_{false}, dirty_{false}, sizeValid_{false}, forceSync_{false};
+  uint64_t dragRev_ = 0;
   std::mutex mu_;
   std::deque<std::function<void(Renderer&)>> ops_;
   uint32_t pendingW_ = 1, pendingH_ = 1, targetW_ = 0, targetH_ = 0, surfaceW_ = 0, surfaceH_ = 0, deviceGen_ = 0;
@@ -307,6 +384,11 @@ class ViewportHost : public std::enable_shared_from_this<ViewportHost> {
 
 std::mutex g_hostsMutex;
 std::map<std::string, std::weak_ptr<ViewportHost>> g_hosts;
+
+void InvalidateAllHosts() {
+  std::lock_guard l(g_hostsMutex);
+  for (auto& [id, w] : g_hosts) if (auto h = w.lock()) h->Invalidate();
+}
 
 std::shared_ptr<ViewportHost> FindHost(const std::string& id) {
   std::lock_guard l(g_hostsMutex);
@@ -328,6 +410,14 @@ void EmitSelection(const std::string& viewportId, uint32_t id) {
   EmitToJs("{\"type\":\"selection\",\"viewportId\":\"" + viewportId + "\",\"id\":" + std::to_string(id) + "}");
 }
 
+void DeleteSelection() {
+  auto sel = Doc().Selection();
+  if (sel.empty()) return;
+  auto r = DocRun("scene.node.delete", Json::MakeObject().Set("id", sel[0]), true);
+  if (!r.ok && r.errorCode == "HAS_DEPENDENTS")  // the UI asks for confirmation, then re-sends with cascade:true
+    EmitDoc("{\"type\":\"deleteBlocked\",\"id\":\"" + sel[0] + "\",\"dependents\":" + std::to_string(r.details["dependentIds"].AsArray().size()) + "}");
+}
+
 void WireInput(const rn::ComponentView& view, ViewState* st) {
   const int32_t tag = view.Tag();
   view.PointerPressed([st, tag](auto const& sender, input::PointerRoutedEventArgs const& a) {
@@ -339,15 +429,24 @@ void WireInput(const rn::ComponentView& view, ViewState* st) {
     st->last = st->downPos = pt.Position();
     st->dragged = false;
     sender.as<rn::Composition::ComponentView>().CapturePointer(a.Pointer());
+    if (st->down[0] && st->host) {  // a press on a gizmo handle starts a drag (decided on the render thread)
+      const float s = st->host->Scale(), px = pt.Position().X * s, py = pt.Position().Y * s;
+      auto host = st->host;
+      host->Post([px, py, host](Renderer& r) { if (r.GizmoBegin(px, py)) host->BeginDrag(); });
+    }
     a.Handled(true);
   });
   view.PointerMoved([st, tag](auto const&, input::PointerRoutedEventArgs const& a) {
     if (!st->host || !(st->down[0] || st->down[1] || st->down[2])) return;
     auto pos = a.GetCurrentPoint(tag).Position();
-    float s = st->host->Scale();
+    const float s = st->host->Scale();
     float dx = (pos.X - st->last.X) * s, dy = (pos.Y - st->last.Y) * s;
     st->last = pos;
     if (std::abs(pos.X - st->downPos.X) + std::abs(pos.Y - st->downPos.Y) > 3.0f) st->dragged = true;
+    if (st->down[0]) {
+      const float px = pos.X * s, py = pos.Y * s;
+      st->host->Post([px, py](Renderer& r) { r.GizmoUpdate(px, py); });  // no-op unless a gizmo drag is active
+    }
     if (!st->dragged) return;
     const bool shift = (a.KeyModifiers() & winrt::Windows::System::VirtualKeyModifiers::Shift) == winrt::Windows::System::VirtualKeyModifiers::Shift;
     const bool alt = (a.KeyModifiers() & winrt::Windows::System::VirtualKeyModifiers::Menu) == winrt::Windows::System::VirtualKeyModifiers::Menu;
@@ -361,17 +460,15 @@ void WireInput(const rn::ComponentView& view, ViewState* st) {
   });
   view.PointerReleased([st, tag](auto const& sender, input::PointerRoutedEventArgs const& a) {
     auto pt = a.GetCurrentPoint(tag);
-    const bool wasLeftClick = st->down[0] && !st->dragged;
+    const bool wasLeft = st->down[0], dragged = st->dragged;
     st->down[0] = st->down[1] = st->down[2] = false;
     sender.as<rn::Composition::ComponentView>().ReleasePointerCapture(a.Pointer());
-    if (wasLeftClick && st->host) {
-      float s = st->host->Scale();
-      float px = pt.Position().X * s, py = pt.Position().Y * s;
+    if (wasLeft && st->host) {
+      const float s = st->host->Scale(), px = pt.Position().X * s, py = pt.Position().Y * s;
       auto host = st->host;
-      host->Post([px, py, host](Renderer& r) {
-        uint32_t id = r.Pick(px, py);
-        r.Select(id);
-        EmitSelection(host->Id(), id);
+      host->Post([px, py, dragged, host](Renderer& r) {
+        if (r.GizmoActive()) { r.GizmoUpdate(px, py); r.GizmoEnd(); }  // commit: ONE transform command for the whole drag
+        else if (!dragged) host->SelectRuntime(r.Pick(px, py));
       });
     }
     a.Handled(true);
@@ -385,9 +482,21 @@ void WireInput(const rn::ComponentView& view, ViewState* st) {
   view.KeyDown([st](auto const&, input::KeyRoutedEventArgs const& a) {
     if (!st->host) return;
     using K = winrt::Windows::System::VirtualKey;
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0, shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    auto mode = [&](render::GizmoMode m) { st->host->Post([m](Renderer& r) { r.GizmoCancel(); r.SetGizmoMode(m); }); a.Handled(true); };
     switch (a.Key()) {
       case K::F: st->host->Post([](Renderer& r) { r.FrameAll(); }); a.Handled(true); break;
       case K::Home: st->host->Post([](Renderer& r) { r.Camera() = render::OrbitCamera{}; }); a.Handled(true); break;
+      case K::Q: if (!ctrl) mode(render::GizmoMode::None); break;
+      case K::W: if (!ctrl) mode(render::GizmoMode::Translate); break;
+      case K::E: if (!ctrl) mode(render::GizmoMode::Rotate); break;
+      case K::R: if (!ctrl) mode(render::GizmoMode::Scale); break;
+      case K::X: if (!ctrl) { st->host->Post([](Renderer& r) { r.SetGizmoLocal(!r.GizmoLocal()); }); a.Handled(true); } break;
+      case K::Escape: st->host->Post([](Renderer& r) { r.GizmoCancel(); }); a.Handled(true); break;
+      case K::Z: if (ctrl) { DocRun(shift ? "history.redo" : "history.undo"); a.Handled(true); } break;
+      case K::Y: if (ctrl) { DocRun("history.redo"); a.Handled(true); } break;
+      case K::Delete: DeleteSelection(); a.Handled(true); break;
+      case K::S: if (ctrl) { EmitDoc(shift ? "{\"type\":\"shortcut\",\"name\":\"saveAs\"}" : "{\"type\":\"shortcut\",\"name\":\"save\"}"); a.Handled(true); } break;
       default: break;
     }
   });
@@ -400,8 +509,59 @@ REACT_MODULE(AnishapeEngineModule, L"AnishapeEngine")
 struct AnishapeEngineModule {
   REACT_INIT(Init)
   void Init(rn::ReactContext const& ctx) noexcept {
-    std::lock_guard l(g_ctxMutex);
-    g_context = ctx;
+    {
+      std::lock_guard l(g_ctxMutex);
+      g_context = ctx;
+    }
+    Doc().onEvent = [](const core::Event& e) {
+      EmitDoc(Json::MakeObject().Set("type", e.type).Set("data", e.data).Dump());
+      InvalidateAllHosts();
+    };
+    StartAutosave();
+  }
+
+  // ---- document / project API (typed, versioned; same service the viewport input uses)
+  REACT_METHOD(DocCommand, L"docCommand")
+  void DocCommand(std::string json, rn::ReactPromise<std::string>&& p) noexcept { p.Resolve(Doc().ExecuteJson(json).ToJson().Dump()); }
+
+  REACT_METHOD(DocState, L"docState")
+  void DocState(rn::ReactPromise<std::string>&& p) noexcept {
+    auto r = DocRun("document.get");
+    Json j = r.result;
+    j.Set("path", CurrentProjectPath());
+    p.Resolve(j.Dump());
+  }
+
+  REACT_METHOD(ProjectNewM, L"projectNew")
+  void ProjectNewM(rn::ReactPromise<std::string>&& p) noexcept { p.Resolve(ProjectNew()); }
+
+  REACT_METHOD(ProjectOpenM, L"projectOpen")
+  void ProjectOpenM(std::string path, rn::ReactPromise<std::string>&& p) noexcept {
+    std::thread([p = std::move(p), path]() mutable { p.Resolve(ProjectOpen(path)); }).detach();  // may show a dialog
+  }
+
+  REACT_METHOD(ProjectSaveM, L"projectSave")
+  void ProjectSaveM(std::string path, bool saveAs, rn::ReactPromise<std::string>&& p) noexcept {
+    std::thread([p = std::move(p), path, saveAs]() mutable { p.Resolve(ProjectSave(path, saveAs)); }).detach();
+  }
+
+  REACT_METHOD(AutosaveNowM, L"autosaveNow")
+  void AutosaveNowM(rn::ReactPromise<std::string>&& p) noexcept { p.Resolve(AutosaveNow()); }
+
+  REACT_METHOD(RecoveryListM, L"recoveryList")
+  void RecoveryListM(rn::ReactPromise<std::string>&& p) noexcept { p.Resolve(RecoveryList()); }
+
+  REACT_METHOD(RecoveryRestoreM, L"recoveryRestore")
+  void RecoveryRestoreM(std::string file, rn::ReactPromise<std::string>&& p) noexcept { p.Resolve(RecoveryRestore(file)); }
+
+  REACT_METHOD(RecoveryDiscardM, L"recoveryDiscard")
+  void RecoveryDiscardM(std::string file, rn::ReactPromise<std::string>&& p) noexcept { p.Resolve(RecoveryDiscard(file)); }
+
+  REACT_METHOD(TempDirM, L"tempDir")
+  void TempDirM(rn::ReactPromise<std::string>&& p) noexcept {
+    char path[MAX_PATH];
+    GetTempPathA(MAX_PATH, path);
+    p.Resolve(std::string(path));
   }
 
   REACT_METHOD(GetAdapters, L"getAdapters")
@@ -478,18 +638,62 @@ struct AnishapeEngineModule {
       h->Post([on](Renderer& r) { r.Camera().orthographic = on; });
     } else if (type == "viewport.select") {
       const uint32_t id = (uint32_t)obj.GetNamedNumber(L"id", 0);
-      h->Post([id, h](Renderer& r) { r.Select(id); EmitSelection(h->Id(), id); });
+      h->Post([id, h](Renderer&) { h->SelectRuntime(id); });
     } else if (type == "debug.removeDevice") {
       h->Post([](Renderer& r) { r.DebugRemoveDevice(); });
     } else if (type == "viewport.pickObject") {
       // test hook: ray-cast through the projected centre of object `id` (must hit that object); `id` 0 = empty corner
-      const uint32_t id = (uint32_t)obj.GetNamedNumber(L"id", 0);
+      const uint32_t id = obj.HasKey(L"nodeId") ? (obj.GetNamedString(L"nodeId").empty() ? 0u : bridge::RuntimeId(winrt::to_string(obj.GetNamedString(L"nodeId")))) : (uint32_t)obj.GetNamedNumber(L"id", 0);
       h->Post([id, h](Renderer& r) {
         float px = 2, py = 2;
         for (const auto& o : r.Scene()) if (o.id == id) r.Project(o.position, &px, &py);
         const uint32_t hit = r.Pick(px, py);
-        r.Select(hit);
-        EmitSelection(h->Id(), hit);
+        h->SelectRuntime(hit);
+      });
+    } else if (type == "viewport.gizmo") {
+      const std::string m = winrt::to_string(obj.GetNamedString(L"mode", L"none"));
+      const bool local = obj.GetNamedBoolean(L"local", false);
+      const float st = (float)obj.GetNamedNumber(L"snapTranslate", 0), sa = (float)obj.GetNamedNumber(L"snapAngle", 0);
+      h->Post([m, local, st, sa](Renderer& r) {
+        r.GizmoCancel();
+        r.SetGizmoMode(m == "translate" ? render::GizmoMode::Translate : m == "rotate" ? render::GizmoMode::Rotate : m == "scale" ? render::GizmoMode::Scale : render::GizmoMode::None);
+        r.SetGizmoLocal(local);
+        r.snapTranslate = st;
+        r.snapAngleDeg = sa;
+      });
+    } else if (type == "debug.gizmoDrag") {
+      // test hook: drives the real gizmo code path (hit test -> drag -> release -> one document command) without input injection
+      const std::string m = winrt::to_string(obj.GetNamedString(L"mode", L"translate"));
+      const int axis = (int)obj.GetNamedNumber(L"axis", 0);
+      const double amount = obj.GetNamedNumber(L"amount", 0);
+      h->Post([m, axis, amount, h](Renderer& r) {
+        render::SceneObject o{};
+        bool found = false;
+        for (auto& x : r.Scene()) if (x.id == r.Selected()) { o = x; found = true; }
+        if (!found) return;
+        r.GizmoCancel();
+        r.SetGizmoLocal(false);
+        r.SetGizmoMode(m == "rotate" ? render::GizmoMode::Rotate : m == "scale" ? render::GizmoMode::Scale : render::GizmoMode::Translate);
+        const float L = r.Camera().distance * 0.18f;
+        float hx = 0, hy = 0, tx = 0, ty = 0;
+        if (m == "rotate") {
+          r.GizmoRingPixel(axis, 0.6f, &hx, &hy);
+          r.GizmoRingPixel(axis, 0.6f + (float)amount * 3.14159265f / 180.f, &tx, &ty);
+        } else {
+          r.GizmoHandlePixel(axis, &hx, &hy);
+          const float dist = m == "scale" ? 0.7f * L * (float)amount : 0.7f * L + (float)amount;
+          const float d[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+          DirectX::XMVECTOR dv = DirectX::XMVectorSet(d[axis][0], d[axis][1], d[axis][2], 0);
+          if (m == "scale") dv = DirectX::XMVector3Rotate(dv, DirectX::XMLoadFloat4(&o.rotation));  // scale handles follow the object's own axes
+          DirectX::XMFLOAT3 df;
+          DirectX::XMStoreFloat3(&df, dv);
+          r.Project({o.position.x + df.x * dist, o.position.y + df.y * dist, o.position.z + df.z * dist}, &tx, &ty);
+        }
+        if (r.GizmoBegin(hx, hy)) {
+          h->BeginDrag();
+          r.GizmoUpdate(tx, ty);
+          r.GizmoEnd();
+        }
       });
     } else {
       p.Reject(rn::ReactError{"UNSUPPORTED", "unknown command type: " + type});

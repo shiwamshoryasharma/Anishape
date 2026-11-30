@@ -1,0 +1,169 @@
+#include "DocumentBridge.h"
+
+#include <windows.h>
+#include <shobjidl.h>
+
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <future>
+#include <mutex>
+#include <thread>
+
+#include "../persistence/Project.h"
+
+#pragma comment(lib, "ole32.lib")
+
+namespace fs = std::filesystem;
+
+namespace anishape::bridge {
+
+using core::Json;
+
+core::DocumentService& Doc() {
+  static core::DocumentService d;
+  return d;
+}
+
+namespace {
+std::mutex g_pathMu;
+std::string g_path;
+
+std::string Utf8(const std::wstring& w) {
+  if (w.empty()) return {};
+  int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+  std::string s(n, 0);
+  WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
+  return s;
+}
+std::wstring Wide(const std::string& s) {
+  if (s.empty()) return {};
+  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+  std::wstring w(n, 0);
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+  return w;
+}
+fs::path ToPath(const std::string& s) { return fs::path(Wide(s)); }
+
+std::string Fail(const std::string& err, bool cancelled = false) {
+  return Json::MakeObject().Set("ok", false).Set("error", err).Set("cancelled", cancelled).Dump();
+}
+std::string Ok(Json extra = Json::MakeObject()) { return extra.Set("ok", true).Dump(); }
+
+void SetPath(const std::string& p) { std::lock_guard l(g_pathMu); g_path = p; }
+
+/// Native Open/Save dialog on its own STA thread. Returns "" when cancelled.
+std::string PickPath(bool save, const std::string& suggested) {
+  std::promise<std::string> pr;
+  auto fut = pr.get_future();
+  std::thread([&pr, save, suggested] {
+    std::string result;
+    if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
+      IFileDialog* dlg = nullptr;
+      if (SUCCEEDED(CoCreateInstance(save ? CLSID_FileSaveDialog : CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
+        DWORD opts = 0;
+        dlg->GetOptions(&opts);
+        dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | (save ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST));
+        COMDLG_FILTERSPEC spec[] = {{L"Anishape project (*.anishape)", L"*.anishape"}};
+        dlg->SetFileTypes(1, spec);
+        dlg->SetDefaultExtension(L"anishape");
+        if (save && !suggested.empty()) dlg->SetFileName(Wide(suggested).c_str());
+        HWND owner = FindWindowW(nullptr, L"Anishape");
+        if (SUCCEEDED(dlg->Show(owner))) {
+          IShellItem* item = nullptr;
+          if (SUCCEEDED(dlg->GetResult(&item))) {
+            PWSTR p = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) { result = Utf8(p); CoTaskMemFree(p); }
+            item->Release();
+          }
+        }
+        dlg->Release();
+      }
+      CoUninitialize();
+    }
+    pr.set_value(result);
+  }).detach();
+  return fut.get();
+}
+
+std::atomic<bool> g_autosaveStarted{false};
+}  // namespace
+
+std::string CurrentProjectPath() { std::lock_guard l(g_pathMu); return g_path; }
+
+std::string ProjectNew() {
+  core::Document d;
+  d.meta.projectId = core::NewUuid();
+  Doc().Load(std::move(d));
+  SetPath("");
+  return Ok();
+}
+
+std::string ProjectOpen(const std::string& path) {
+  std::string p = path.empty() ? PickPath(false, "") : path;
+  if (p.empty()) return Fail("cancelled", true);
+  core::Document d;
+  std::string err;
+  if (!persist::OpenProject(ToPath(p), &d, &err)) return Fail(err);
+  Doc().Load(std::move(d), true);
+  SetPath(p);
+  return Ok(Json::MakeObject().Set("path", p));
+}
+
+std::string ProjectSave(const std::string& path, bool saveAs) {
+  auto snap = Doc().Snapshot();
+  std::string target = path;
+  if (target.empty() && !saveAs) target = CurrentProjectPath();
+  if (target.empty()) {
+    target = PickPath(true, snap->meta.name + ".anishape");
+    if (target.empty()) return Fail("cancelled", true);
+  }
+  std::string err;
+  if (!persist::SaveProject(ToPath(target), *snap, &err)) return Fail(err);
+  Doc().MarkSavedHash(snap->Hash());  // the document may already have moved on; only what was written counts as saved
+  SetPath(target);
+  std::error_code ec;
+  fs::remove(persist::DefaultRecoveryDir() / (snap->meta.projectId + ".autosave.anishape"), ec);
+  return Ok(Json::MakeObject().Set("path", target));
+}
+
+std::string AutosaveNow() {
+  auto snap = Doc().Snapshot();
+  std::string err;
+  if (!persist::Autosave(*snap, persist::DefaultRecoveryDir(), &err)) return Fail(err);
+  return Ok();
+}
+
+std::string RecoveryList() {
+  Json arr = Json::MakeArray();
+  for (const auto& r : persist::ListRecovery(persist::DefaultRecoveryDir()))
+    arr.Push(Json::MakeObject().Set("file", Utf8(r.file.wstring())).Set("projectId", r.projectId).Set("name", r.name));
+  return Json::MakeObject().Set("ok", true).Set("items", std::move(arr)).Dump();
+}
+
+std::string RecoveryRestore(const std::string& file) {
+  core::Document d;
+  std::string err;
+  if (!persist::OpenProject(ToPath(file), &d, &err)) return Fail(err);
+  Doc().Load(std::move(d), false);  // restored work is unsaved by definition
+  SetPath("");
+  return Ok();
+}
+
+std::string RecoveryDiscard(const std::string& file) {
+  std::error_code ec;
+  fs::remove(ToPath(file), ec);
+  return Ok();
+}
+
+void StartAutosave() {
+  if (g_autosaveStarted.exchange(true)) return;
+  std::thread([] {
+    for (;;) {
+      std::this_thread::sleep_for(std::chrono::seconds(20));
+      if (Doc().Dirty()) AutosaveNow();
+    }
+  }).detach();
+}
+
+}  // namespace anishape::bridge
