@@ -6,10 +6,12 @@ type Raw = {
   telemetry(viewportId: string): Promise<string>;
   command(viewportId: string, json: string): Promise<string>;
   docCommand(json: string): Promise<string>;
+  docCommandAsync(json: string): Promise<string>;
   docState(): Promise<string>;
   projectNew(): Promise<string>;
   projectOpen(path: string): Promise<string>;
   projectSave(path: string, saveAs: boolean): Promise<string>;
+  pickMeshFile(): Promise<string>;
   autosaveNow(): Promise<string>;
   recoveryList(): Promise<string>;
   recoveryRestore(file: string): Promise<string>;
@@ -58,12 +60,13 @@ export const onViewportEvent = (cb: (e: ViewportEvent) => void) => {
 // ---------------------------------------------------------------- document (versioned command API, see docs/api)
 export type V3 = [number, number, number];
 export type DocNode = {
-  id: string; name: string; parent: string | null; kind: 'box' | 'cylinder' | 'sphere' | 'frame';
+  id: string; name: string; parent: string | null; kind: 'box' | 'cylinder' | 'sphere' | 'frame' | 'mesh'; asset?: string;
   translation: V3; rotation: [number, number, number, number]; scale: V3; color: V3; roughness: number; metallic: number;
 };
 export type DocState = {
   meta: {projectId: string; name: string}; nodes: DocNode[]; revision: number; dirty: boolean;
   undoDepth: number; redoDepth: number; selection: string[]; path: string;
+  assets?: {id: string; name: string; format: string; file: string; triangles: number; vertices: number; materials: number; boundsMin: V3; boundsMax: V3}[];
 };
 export type DocResponse = {
   ok: boolean; requestId: string; revision: number; changedIds: string[]; diagnostics: unknown[];
@@ -99,10 +102,17 @@ export const docCommand = async (type: string, payload: object = {}, expectedRev
   return JSON.parse(await raw!.docCommand(JSON.stringify({apiVersion: 1, requestId: `ui-${Date.now()}`, type, payload, expectedRevision: expectedRevision ?? knownRevision})));
 };
 
+/** scene.import: parsed off the UI thread; resolves when the document has merged the staged file in one transaction. */
+export const importMesh = async (path: string, opts: {unitScale?: number; upAxis?: 'Y' | 'Z'; translation?: V3} = {}): Promise<DocResponse> => {
+  await docState();
+  return JSON.parse(await raw!.docCommandAsync(JSON.stringify({apiVersion: 1, requestId: `import-${Date.now()}`, type: 'scene.import', payload: {path, ...opts}, expectedRevision: knownRevision})));
+};
+
 export type ProjectResult = {ok: boolean; error?: string; cancelled?: boolean; path?: string};
 export const projectNew = async (): Promise<ProjectResult> => JSON.parse(await raw!.projectNew());
 export const projectOpen = async (path = ''): Promise<ProjectResult> => JSON.parse(await raw!.projectOpen(path));
 export const projectSave = async (path = '', saveAs = false): Promise<ProjectResult> => JSON.parse(await raw!.projectSave(path, saveAs));
+export const pickMeshFile = async (): Promise<ProjectResult> => JSON.parse(await raw!.pickMeshFile());
 export const autosaveNow = async (): Promise<ProjectResult> => JSON.parse(await raw!.autosaveNow());
 export type RecoveryItem = {file: string; projectId: string; name: string};
 export const recoveryList = async (): Promise<RecoveryItem[]> => JSON.parse(await raw!.recoveryList()).items ?? [];

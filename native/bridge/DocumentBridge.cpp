@@ -53,10 +53,10 @@ std::string Ok(Json extra = Json::MakeObject()) { return extra.Set("ok", true).D
 void SetPath(const std::string& p) { std::lock_guard l(g_pathMu); g_path = p; }
 
 /// Native Open/Save dialog on its own STA thread. Returns "" when cancelled.
-std::string PickPath(bool save, const std::string& suggested) {
+std::string PickPath(bool save, const std::string& suggested, bool meshes = false) {
   std::promise<std::string> pr;
   auto fut = pr.get_future();
-  std::thread([&pr, save, suggested] {
+  std::thread([&pr, save, suggested, meshes] {
     std::string result;
     if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
       IFileDialog* dlg = nullptr;
@@ -64,9 +64,10 @@ std::string PickPath(bool save, const std::string& suggested) {
         DWORD opts = 0;
         dlg->GetOptions(&opts);
         dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | (save ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST));
-        COMDLG_FILTERSPEC spec[] = {{L"Anishape project (*.anishape)", L"*.anishape"}};
-        dlg->SetFileTypes(1, spec);
-        dlg->SetDefaultExtension(L"anishape");
+        COMDLG_FILTERSPEC projectSpec[] = {{L"Anishape project (*.anishape)", L"*.anishape"}};
+        COMDLG_FILTERSPEC meshSpec[] = {{L"3D models (*.stl;*.obj;*.gltf;*.glb;*.dae)", L"*.stl;*.obj;*.gltf;*.glb;*.dae"}, {L"All files", L"*.*"}};
+        if (meshes) dlg->SetFileTypes(2, meshSpec);
+        else { dlg->SetFileTypes(1, projectSpec); dlg->SetDefaultExtension(L"anishape"); }
         if (save && !suggested.empty()) dlg->SetFileName(Wide(suggested).c_str());
         HWND owner = FindWindowW(nullptr, L"Anishape");
         if (SUCCEEDED(dlg->Show(owner))) {
@@ -90,6 +91,11 @@ std::atomic<bool> g_autosaveStarted{false};
 }  // namespace
 
 std::string CurrentProjectPath() { std::lock_guard l(g_pathMu); return g_path; }
+
+std::string PickMeshFile() {
+  const std::string p = PickPath(false, "", true);
+  return p.empty() ? Fail("cancelled", true) : Ok(Json::MakeObject().Set("path", p));
+}
 
 std::string ProjectNew() {
   core::Document d;

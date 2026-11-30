@@ -15,6 +15,8 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -40,7 +42,22 @@ struct AdapterInfo {
 std::vector<AdapterInfo> EnumerateAdapters(int64_t overrideLuidLow = -1);
 std::string AdaptersToJson(const std::vector<AdapterInfo>& a);
 
-enum class Shape : uint8_t { Box, Cylinder, Sphere, Frame };
+enum class Shape : uint8_t { Box, Cylinder, Sphere, Frame, Mesh };
+
+/// Triangle mesh handed to the renderer WITHOUT copying: the pointers stay valid while `owner` is alive.
+struct MeshSubset {
+  uint32_t first = 0, count = 0;  // index range
+  float color[4] = {0.7f, 0.72f, 0.78f, 1.f};
+};
+struct MeshData {
+  const float* positions = nullptr;  // xyz per vertex
+  const float* normals = nullptr;
+  const uint32_t* indices = nullptr;
+  uint32_t vertexCount = 0, indexCount = 0;
+  std::vector<MeshSubset> subsets;
+  float boundsMin[3] = {0, 0, 0}, boundsMax[3] = {0, 0, 0};
+  std::shared_ptr<const void> owner;
+};
 enum class GizmoMode : uint8_t { None, Translate, Rotate, Scale };
 
 struct SceneObject {
@@ -50,6 +67,7 @@ struct SceneObject {
   DirectX::XMFLOAT3 color{0.6f, 0.7f, 0.9f};
   DirectX::XMFLOAT4 rotation{0, 0, 0, 1};  // world-space unit quaternion (x, y, z, w)
   Shape shape = Shape::Box;
+  std::shared_ptr<const MeshData> mesh;  // Shape::Mesh; `size` is then the node scale (geometry multiplier)
 };
 
 struct GizmoResult {
@@ -203,6 +221,12 @@ class Renderer {
   ComPtr<ID3D12Resource> readback_;
 
   std::vector<SceneObject> objects_;
+  struct GpuMesh {
+    ComPtr<ID3D12Resource> vb, ib;
+    std::shared_ptr<const MeshData> keep;
+  };
+  std::map<const MeshData*, GpuMesh> gpuMeshes_;
+  GpuMesh* EnsureMesh(const std::shared_ptr<const MeshData>& m);
 
   void Ray(float px, float py, DirectX::XMVECTOR* o, DirectX::XMVECTOR* d) const;
   float GizmoLength() const;

@@ -13,7 +13,7 @@ struct ArchiveEntry {
 };
 
 struct ArchiveLimits {
-  size_t maxEntries = 256;
+  size_t maxEntries = 4096;
   uint64_t maxEntryBytes = 256ull << 20;
   uint64_t maxTotalBytes = 1024ull << 20;
 };

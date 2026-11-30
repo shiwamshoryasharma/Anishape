@@ -4,10 +4,13 @@
 #pragma once
 #include <cmath>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "Json.h"
+#include "Mesh.h"
 
 namespace anishape::core {
 
@@ -27,7 +30,7 @@ Vec3 Rotate(const Quat& q, const Vec3& v);
 /// URDF roll/pitch/yaw (fixed axes, R = Rz(yaw) Ry(pitch) Rx(roll)) in radians.
 Quat FromRpy(double roll, double pitch, double yaw);
 
-enum class Kind { Box, Cylinder, Sphere, Frame };
+enum class Kind { Box, Cylinder, Sphere, Frame, Mesh };
 const char* KindName(Kind k);
 bool KindFromName(const std::string& s, Kind* out);
 
@@ -39,7 +42,8 @@ struct Node {
   Vec3 translation;    // parent-local, metres
   Quat rotation;       // parent-local
   Vec3 scale{1, 1, 1}; // geometry size multiplier (box: edge lengths in metres)
-  Vec3 color{0.62, 0.70, 0.86};
+  Vec3 color{0.62, 0.70, 0.86};  // for meshes: a tint multiplied with the authored material colours
+  std::string asset;   // Kind::Mesh: id of a MeshAsset in Document::assets
   double roughness = 0.45;
   double metallic = 0.1;
   bool operator==(const Node&) const = default;
@@ -65,6 +69,9 @@ class Document {
  public:
   Meta meta;
   std::vector<Node> nodes;  // creation order; parents may appear anywhere
+  /// Content-addressed mesh assets (immutable, shared between document copies). Assets stay in memory after an undo so a redo can
+  /// restore the node; only assets still referenced by a node are written to a project file.
+  std::map<std::string, std::shared_ptr<const MeshAsset>> assets;
 
   const Node* Find(const std::string& id) const;
   int IndexOf(const std::string& id) const;
@@ -76,10 +83,11 @@ class Document {
   std::string UniqueName(const std::string& base) const;
 
   Json ToJson() const;
-  static bool FromJson(const Json& j, Document* out, std::string* err);
+  static bool FromJson(const Json& j, Document* out, std::string* err, const std::map<std::string, std::shared_ptr<const MeshAsset>>* assets = nullptr);
   /// Structural validation (ids, parents, cycles, finite numbers, name rules).
   bool Validate(std::string* err) const;
-  uint64_t Hash() const;  // FNV-1a over the canonical JSON
+  std::vector<std::string> ReferencedAssets() const;
+  uint64_t Hash() const;  // FNV-1a over the canonical JSON (mesh nodes carry their content-addressed asset id)
   bool operator==(const Document& o) const { return meta == o.meta && nodes == o.nodes; }
 };
 

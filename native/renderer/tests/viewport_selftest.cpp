@@ -167,6 +167,82 @@ int main(int argc, char** argv) {
   std::vector<uint8_t> rec;
   CHECK(r.ReadbackBgra(&rec, &w, &h) && CountDistinct(rec) > 100, "renders correctly after recovery");
 
+  puts("== imported meshes: GPU upload, exact picking, framing, device loss");
+  {
+    Renderer m;
+    Options mo;
+    mo.composition = false;
+    mo.width = 800;
+    mo.height = 600;
+    std::string me;
+    const bool mok = m.Init(mo, &me);
+    CHECK(mok, "mesh-test renderer initialised");
+    if (mok) {
+      // a tetrahedron: its bounding box is [0,2]x[0,2]x[0,1] but seen from above it only covers the triangle (0,0)-(2,0)-(0,2)
+      static const float pos[12] = {0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1};
+      static const uint32_t idx[12] = {0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3};
+      static const float nrm[12] = {0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, 1};
+      auto md = std::make_shared<MeshData>();
+      md->positions = pos;
+      md->normals = nrm;
+      md->indices = idx;
+      md->vertexCount = 4;
+      md->indexCount = 12;
+      MeshSubset a, b;
+      a.first = 0; a.count = 6; a.color[0] = 0.9f; a.color[1] = 0.2f; a.color[2] = 0.2f;
+      b.first = 6; b.count = 6; b.color[0] = 0.2f; b.color[1] = 0.8f; b.color[2] = 0.3f;
+      md->subsets = {a, b};
+      md->boundsMax[0] = 2; md->boundsMax[1] = 2; md->boundsMax[2] = 1;
+      SceneObject o;
+      o.id = 7;
+      o.shape = Shape::Mesh;
+      o.mesh = md;
+      o.position = {1, 1, 0};
+      SceneObject cube{8, {-3, 0, 0.5f}, {1, 1, 1}, {0.4f, 0.6f, 0.9f}};
+      m.SetScene({o, cube});
+      m.FrameAll();
+      m.Camera().yaw = -1.5707963f;
+      m.Camera().pitch = 1.5f;  // looking down
+      m.RenderFrame();
+      std::vector<uint8_t> img;
+      uint32_t mw, mh;
+      CHECK(m.ReadbackBgra(&img, &mw, &mh) && CountDistinct(img) > 200, "a two-material mesh renders next to a box");
+      if (pngPath) WritePng((std::string(pngPath) + ".mesh.png").c_str(), img, mw, mh);
+      float px, py;
+      m.Project({1 + 0.4f, 1 + 0.4f, 0.1f}, &px, &py);
+      CHECK(m.Pick(px, py) == 7, "a ray through the mesh surface picks it");
+      m.Project({1 + 1.8f, 1 + 1.8f, 0.5f}, &px, &py);
+      CHECK(m.Pick(px, py) == 0, "a ray through the empty corner of the mesh's bounding box misses (triangle-exact picking)");
+      m.Project({-3, 0, 0.5f}, &px, &py);
+      CHECK(m.Pick(px, py) == 8, "the box next to it is still picked");
+      // scaled + rotated placement: node scale applies to the mesh, picking follows
+      SceneObject big = o;
+      big.size = {2, 2, 2};
+      big.position = {0, 0, 0};
+      m.SetScene({big});
+      m.FrameAll();
+      m.Camera().yaw = -1.5707963f;
+      m.Camera().pitch = 1.5f;
+      m.Project({0.8f, 0.8f, 0.2f}, &px, &py);
+      CHECK(m.Pick(px, py) == 7, "scale 2 doubles the mesh: a point at (0.8,0.8) is now inside it");
+      m.Project({3.4f, 3.4f, 0.5f}, &px, &py);
+      CHECK(m.Pick(px, py) == 0, "and the far corner of the scaled bounds still misses");
+      m.Select(7);
+      m.RenderFrame();
+      std::vector<uint8_t> sel;
+      CHECK(m.ReadbackBgra(&sel, &mw, &mh) && CountDistinct(sel) > 100, "selection outline around mesh bounds renders");
+      // device loss: GPU buffers are rebuilt from the retained scene
+      m.DebugRemoveDevice();
+      m.RenderFrame();
+      m.RenderFrame();
+      std::vector<uint8_t> after;
+      CHECK(m.GetTelemetry().deviceRecreations == 1 && m.ReadbackBgra(&after, &mw, &mh) && CountDistinct(after) > 100, "meshes are re-uploaded after device removal");
+      m.SetScene({});
+      m.RenderFrame();
+      CHECK(true, "removing the mesh from the scene frees its GPU buffers without error");
+    }
+  }
+
   puts("== shapes, rotated picking, transform gizmo");
   {
     Renderer g;

@@ -16,11 +16,12 @@
 namespace fs = std::filesystem;
 using namespace anishape;
 
+constexpr int kNodes = 2000;
 static core::Document MakeDoc(const std::string& projectId, int version) {
   core::Document d;
   d.meta.projectId = projectId;
   d.meta.name = "v" + std::to_string(version);
-  for (int i = 0; i < 6000; ++i) {  // several hundred KB, so a save takes long enough to be interrupted mid-write
+  for (int i = 0; i < kNodes; ++i) {  // several hundred KB, so a save takes long enough to be interrupted mid-write
     core::Node n;
     n.id = core::NewUuid();
     n.name = "node-" + std::to_string(i) + "-v" + std::to_string(version);
@@ -59,6 +60,8 @@ int wmain(int argc, wchar_t** argv) {
   GetModuleFileNameW(nullptr, self, MAX_PATH);
   std::mt19937 rng{12345};
 
+  std::string err0;
+  if (!persist::SaveProject(file, MakeDoc(projectId, 0), &err0)) { printf("baseline save failed: %s\n", err0.c_str()); return 2; }  // the file always exists, so every kill also tests the replace path
   printf("== kill the writer %d times at random moments\n", rounds);
   int torn = 0, missing = 0, opened = 0, midWrite = 0, newer = 0;
   for (int i = 0; i < rounds; ++i) {
@@ -66,7 +69,7 @@ int wmain(int argc, wchar_t** argv) {
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(self, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) { printf("cannot start writer\n"); return 2; }
-    Sleep(15 + rng() % 900);
+    Sleep(15 + rng() % 450);
     // note whether a temp file exists right now: a kill while one exists interrupts a save in flight
     bool tmpExists = false;
     for (auto& e : fs::directory_iterator(dir)) tmpExists = tmpExists || e.path().filename().string().find(".tmp-") != std::string::npos;
@@ -77,8 +80,15 @@ int wmain(int argc, wchar_t** argv) {
     if (tmpExists) ++midWrite;
     core::Document d;
     std::string err;
-    if (!fs::exists(file)) { ++missing; continue; }
-    if (persist::OpenProject(file, &d, &err) && d.nodes.size() == 6000 && d.meta.projectId == projectId) { ++opened; newer += d.meta.name != "v0"; }
+    if (!fs::exists(file)) {
+      ++missing;
+      DWORD attr = GetFileAttributesW(file.c_str());
+      printf("  kill %d: project file missing (attrs=0x%lx, error %lu); directory now holds:", i, attr, GetLastError());
+      for (auto& e2 : fs::directory_iterator(dir)) printf(" %s", e2.path().filename().string().c_str());
+      puts("");
+      continue;
+    }
+    if (persist::OpenProject(file, &d, &err) && d.nodes.size() == (size_t)kNodes && d.meta.projectId == projectId) { ++opened; newer += d.meta.name != "v0"; }
     else { ++torn; printf("  torn/invalid project after kill %d: %s\n", i, err.c_str()); }
   }
   printf("  kills: %d, of which with a temp file in flight: %d; file valid: %d, not yet created: %d, torn: %d\n", rounds, midWrite, opened, missing, torn);

@@ -257,6 +257,7 @@ void Renderer::Shutdown() {
   ReleaseTargets();
   rtvHeap_.Reset();
   dsvHeap_.Reset();
+  gpuMeshes_.clear();
   psoMesh_.Reset(); psoLine_.Reset(); psoBg_.Reset(); rootSig_.Reset();
   vbCube_.Reset(); ibCube_.Reset(); vbEdges_.Reset(); vbGrid_.Reset();
   vbCyl_.Reset(); ibCyl_.Reset(); vbSph_.Reset(); ibSph_.Reset(); vbAxes_.Reset(); psoOverlay_.Reset();
@@ -686,7 +687,7 @@ void Renderer::Record(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE
   struct Geo { ID3D12Resource* vb; ID3D12Resource* ib; uint32_t vbytes, n; };
   const Geo geos[3] = {{vbCube_.Get(), ibCube_.Get(), 24 * (UINT)sizeof(MeshV), 36}, {vbCyl_.Get(), ibCyl_.Get(), 0, cylIdx_}, {vbSph_.Get(), ibSph_.Get(), 0, sphIdx_}};
   for (const auto& o : objects_) {
-    if (o.shape == Shape::Frame) continue;
+    if (o.shape == Shape::Frame || o.shape == Shape::Mesh) continue;
     const Geo& g = geos[(int)o.shape];
     D3D12_VERTEX_BUFFER_VIEW mv{g.vb->GetGPUVirtualAddress(), (UINT)g.vb->GetDesc().Width, sizeof(MeshV)};
     D3D12_INDEX_BUFFER_VIEW iv{g.ib->GetGPUVirtualAddress(), g.n * 2, DXGI_FORMAT_R16_UINT};
@@ -694,6 +695,22 @@ void Renderer::Record(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE
     cl->IASetIndexBuffer(&iv);
     push(modelOf(o, true), {o.color.x, o.color.y, o.color.z, 1}, o.id == selected_ ? 1.f : 0.f);
     cl->DrawIndexedInstanced(g.n, 1, 0, 0, 0);
+  }
+
+  // imported meshes: one draw per material subset (authored colour * node tint)
+  for (const auto& o : objects_) {
+    if (o.shape != Shape::Mesh) continue;
+    GpuMesh* g = EnsureMesh(o.mesh);
+    if (!g) continue;
+    D3D12_VERTEX_BUFFER_VIEW mv{g->vb->GetGPUVirtualAddress(), (UINT)g->vb->GetDesc().Width, sizeof(MeshV)};
+    D3D12_INDEX_BUFFER_VIEW iv{g->ib->GetGPUVirtualAddress(), (UINT)g->ib->GetDesc().Width, DXGI_FORMAT_R32_UINT};
+    cl->IASetVertexBuffers(0, 1, &mv);
+    cl->IASetIndexBuffer(&iv);
+    const XMMATRIX mm = modelOf(o, true);
+    for (const auto& sub : o.mesh->subsets) {
+      push(mm, {sub.color[0] * o.color.x, sub.color[1] * o.color.y, sub.color[2] * o.color.z, 1}, o.id == selected_ ? 1.f : 0.f);
+      cl->DrawIndexedInstanced(sub.count, 1, sub.first, 0, 0);
+    }
   }
 
   // frames (no geometry): small RGB axes, depth tested
@@ -718,7 +735,14 @@ void Renderer::Record(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE
       SceneObject b = o;
       if (o.shape == Shape::Frame) b.size = {0.3f, 0.3f, 0.3f};
       b.size = {b.size.x * 1.004f, b.size.y * 1.004f, b.size.z * 1.004f};
-      push(modelOf(b, true), {1, 1, 1, 1}, 0);
+      if (o.shape == Shape::Mesh && o.mesh) {  // unit cube -> mesh bounds (extent, then centre offset in the mesh's own space), then the node transform
+        const auto& mb = *o.mesh;
+        const XMMATRIX ext = XMMatrixScaling(std::max(mb.boundsMax[0] - mb.boundsMin[0], 1e-4f), std::max(mb.boundsMax[1] - mb.boundsMin[1], 1e-4f), std::max(mb.boundsMax[2] - mb.boundsMin[2], 1e-4f));
+        const XMMATRIX cen = XMMatrixTranslation((mb.boundsMin[0] + mb.boundsMax[0]) / 2, (mb.boundsMin[1] + mb.boundsMax[1]) / 2, (mb.boundsMin[2] + mb.boundsMax[2]) / 2);
+        push(ext * cen * modelOf(b, true), {1, 1, 1, 1}, 0);
+      } else {
+        push(modelOf(b, true), {1, 1, 1, 1}, 0);
+      }
       cl->DrawInstanced(24, 1, 0, 0);
     }
   }
@@ -861,7 +885,38 @@ void Renderer::DebugRemoveDevice() {
 }
 
 // ---------------------------------------------------------------- scene / camera / picking
-void Renderer::SetScene(std::vector<SceneObject> o) { objects_ = std::move(o); }
+void Renderer::SetScene(std::vector<SceneObject> o) {
+  objects_ = std::move(o);
+  if (gpuMeshes_.empty()) return;
+  std::vector<const MeshData*> dead;
+  for (auto& kv : gpuMeshes_) {
+    bool used = false;
+    for (const auto& ob : objects_) used = used || (ob.mesh && ob.mesh.get() == kv.first);
+    if (!used) dead.push_back(kv.first);
+  }
+  if (!dead.empty()) {
+    WaitIdle();  // the GPU may still read these buffers
+    for (auto* d : dead) gpuMeshes_.erase(d);
+  }
+}
+
+Renderer::GpuMesh* Renderer::EnsureMesh(const std::shared_ptr<const MeshData>& m) {
+  if (!m || !device_ || !m->positions || !m->indices || !m->vertexCount || !m->indexCount) return nullptr;
+  auto it = gpuMeshes_.find(m.get());
+  if (it != gpuMeshes_.end()) return &it->second;
+  std::vector<MeshV> verts(m->vertexCount);
+  for (uint32_t i = 0; i < m->vertexCount; ++i) {
+    memcpy(verts[i].p, &m->positions[(size_t)i * 3], 12);
+    if (m->normals) memcpy(verts[i].n, &m->normals[(size_t)i * 3], 12);
+    else { verts[i].n[0] = 0; verts[i].n[1] = 0; verts[i].n[2] = 1; }
+  }
+  GpuMesh g;
+  g.vb = UploadBuffer(device_.Get(), verts.data(), verts.size() * sizeof(MeshV));
+  g.ib = UploadBuffer(device_.Get(), m->indices, (size_t)m->indexCount * 4);
+  if (!g.vb || !g.ib) return nullptr;
+  g.keep = m;
+  return &gpuMeshes_.emplace(m.get(), std::move(g)).first->second;
+}
 
 void Renderer::Orbit(float dx, float dy) {
   cam_.yaw -= dx * 0.008f;
@@ -884,8 +939,22 @@ void Renderer::FrameAll() {
   if (objects_.empty()) return;
   XMFLOAT3 mn{1e9f, 1e9f, 1e9f}, mx{-1e9f, -1e9f, -1e9f};
   for (auto& o : objects_) {
-    mn = {std::min(mn.x, o.position.x - o.size.x / 2), std::min(mn.y, o.position.y - o.size.y / 2), std::min(mn.z, o.position.z - o.size.z / 2)};
-    mx = {std::max(mx.x, o.position.x + o.size.x / 2), std::max(mx.y, o.position.y + o.size.y / 2), std::max(mx.z, o.position.z + o.size.z / 2)};
+    XMFLOAT3 c = o.position, h{o.size.x / 2, o.size.y / 2, o.size.z / 2};
+    if (o.shape == Shape::Mesh && o.mesh) {  // rotated, scaled local bounds -> conservative world box
+      const auto& mb = *o.mesh;
+      const XMMATRIX m = XMMatrixScaling(o.size.x, o.size.y, o.size.z) * XMMatrixRotationQuaternion(XMLoadFloat4(&o.rotation));
+      XMFLOAT3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
+      for (int k = 0; k < 8; ++k) {
+        XMFLOAT3 w;
+        XMStoreFloat3(&w, XMVector3TransformCoord(XMVectorSet((k & 1) ? mb.boundsMax[0] : mb.boundsMin[0], (k & 2) ? mb.boundsMax[1] : mb.boundsMin[1], (k & 4) ? mb.boundsMax[2] : mb.boundsMin[2], 1), m));
+        lo = {std::min(lo.x, w.x), std::min(lo.y, w.y), std::min(lo.z, w.z)};
+        hi = {std::max(hi.x, w.x), std::max(hi.y, w.y), std::max(hi.z, w.z)};
+      }
+      c = {o.position.x + (lo.x + hi.x) / 2, o.position.y + (lo.y + hi.y) / 2, o.position.z + (lo.z + hi.z) / 2};
+      h = {(hi.x - lo.x) / 2, (hi.y - lo.y) / 2, (hi.z - lo.z) / 2};
+    }
+    mn = {std::min(mn.x, c.x - h.x), std::min(mn.y, c.y - h.y), std::min(mn.z, c.z - h.z)};
+    mx = {std::max(mx.x, c.x + h.x), std::max(mx.y, c.y + h.y), std::max(mx.z, c.z + h.z)};
   }
   cam_.target = {(mn.x + mx.x) / 2, (mn.y + mx.y) / 2, (mn.z + mx.z) / 2};
   // Fit the bounding sphere into the narrower of the two fields of view (portrait viewports used to clip the scene).
@@ -920,11 +989,20 @@ uint32_t Renderer::Pick(float px, float py) const {
   for (const auto& o : objects_) {
     XMVECTOR qi = XMQuaternionConjugate(XMQuaternionNormalize(XMLoadFloat4(&o.rotation)));
     XMVECTOR lo = XMVector3Rotate(a - XMLoadFloat3(&o.position), qi), ld = XMVector3Rotate(d, qi);
+    const bool isMesh = o.shape == Shape::Mesh && o.mesh;
+    if (isMesh) {  // into the mesh's own (unscaled) space; the ray parameter t stays the world-space distance
+      const XMVECTOR inv = XMVectorSet(1.f / o.size.x, 1.f / o.size.y, 1.f / o.size.z, 0);
+      lo = XMVectorMultiply(lo, inv);
+      ld = XMVectorMultiply(ld, inv);
+    }
     XMFLOAT3 l, dv;
     XMStoreFloat3(&l, lo);
     XMStoreFloat3(&dv, ld);
-    const float ox[3] = {l.x, l.y, l.z}, dd[3] = {dv.x, dv.y, dv.z};
-    const float half[3] = {o.shape == Shape::Frame ? 0.15f : o.size.x / 2, o.shape == Shape::Frame ? 0.15f : o.size.y / 2, o.shape == Shape::Frame ? 0.15f : o.size.z / 2};
+    float ox[3] = {l.x, l.y, l.z};
+    const float dd[3] = {dv.x, dv.y, dv.z};
+    float half[3] = {o.shape == Shape::Frame ? 0.15f : o.size.x / 2, o.shape == Shape::Frame ? 0.15f : o.size.y / 2, o.shape == Shape::Frame ? 0.15f : o.size.z / 2};
+    if (isMesh)
+      for (int k = 0; k < 3; ++k) { half[k] = (o.mesh->boundsMax[k] - o.mesh->boundsMin[k]) / 2; ox[k] -= (o.mesh->boundsMin[k] + o.mesh->boundsMax[k]) / 2; }
     float t0 = 0, t1 = 1e30f;
     bool ok = true;
     for (int k = 0; k < 3 && ok; ++k) {
@@ -936,7 +1014,33 @@ uint32_t Renderer::Pick(float px, float py) const {
         t1 = std::min(t1, std::max(s1, s2));
       }
     }
-    if (ok && t0 <= t1 && t0 < bestT) { bestT = t0; best = o.id; }  // bounds-based pick (exact tessellated picking comes with meshes)
+    if (!(ok && t0 <= t1 && t0 < bestT)) continue;
+    if (isMesh) {  // exact: Moller-Trumbore against every triangle (the bounds test above rejects most objects first)
+      const auto& mh = *o.mesh;
+      const float org[3] = {l.x, l.y, l.z};
+      float hitT = 1e30f;
+      for (uint32_t t = 0; t + 2 < mh.indexCount; t += 3) {
+        const float* p0 = &mh.positions[(size_t)mh.indices[t] * 3];
+        const float* p1 = &mh.positions[(size_t)mh.indices[t + 1] * 3];
+        const float* p2 = &mh.positions[(size_t)mh.indices[t + 2] * 3];
+        const float e1[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]}, e2[3] = {p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]};
+        const float pv[3] = {dd[1] * e2[2] - dd[2] * e2[1], dd[2] * e2[0] - dd[0] * e2[2], dd[0] * e2[1] - dd[1] * e2[0]};
+        const float det = e1[0] * pv[0] + e1[1] * pv[1] + e1[2] * pv[2];
+        if (fabsf(det) < 1e-20f) continue;
+        const float inv = 1.f / det, tv[3] = {org[0] - p0[0], org[1] - p0[1], org[2] - p0[2]};
+        const float u = (tv[0] * pv[0] + tv[1] * pv[1] + tv[2] * pv[2]) * inv;
+        if (u < 0 || u > 1) continue;
+        const float qv[3] = {tv[1] * e1[2] - tv[2] * e1[1], tv[2] * e1[0] - tv[0] * e1[2], tv[0] * e1[1] - tv[1] * e1[0]};
+        const float v = (dd[0] * qv[0] + dd[1] * qv[1] + dd[2] * qv[2]) * inv;
+        if (v < 0 || u + v > 1) continue;
+        const float tt = (e2[0] * qv[0] + e2[1] * qv[1] + e2[2] * qv[2]) * inv;
+        if (tt > 0 && tt < hitT) hitT = tt;
+      }
+      if (hitT < bestT) { bestT = hitT; best = o.id; }
+      continue;
+    }
+    bestT = t0;
+    best = o.id;
   }
   return best;
 }

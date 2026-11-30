@@ -247,6 +247,68 @@ try {
   $s = WaitState { param($s) $s.doc.nodes.Count -eq $n0 }
   Check 'Ctrl+Z brings the deleted node back' ($script:ok)
 
+
+  # ---- mesh import through the native dialog, real pick, gizmo, undo
+  $stlPath = Join-Path $env:TEMP 'anishape-import-cube.stl'
+  $cubeV = @(@(-.15, -.15, 0), @(.15, -.15, 0), @(.15, .15, 0), @(-.15, .15, 0), @(-.15, -.15, .3), @(.15, -.15, .3), @(.15, .15, .3), @(-.15, .15, .3))
+  $cubeT = @(@(0, 2, 1), @(0, 3, 2), @(4, 5, 6), @(4, 6, 7), @(0, 1, 5), @(0, 5, 4), @(1, 2, 6), @(1, 6, 5), @(2, 3, 7), @(2, 7, 6), @(3, 0, 4), @(3, 4, 7))
+  $ms = New-Object IO.MemoryStream; $bw = New-Object IO.BinaryWriter($ms)
+  $bw.Write([byte[]](,32 * 80)); $bw.Write([uint32]12)
+  foreach ($t in $cubeT) { $bw.Write([single]0); $bw.Write([single]0); $bw.Write([single]0); foreach ($vi in $t) { foreach ($c in $cubeV[$vi]) { $bw.Write([single]$c) } }; $bw.Write([uint16]0) }
+  $bw.Flush(); [IO.File]::WriteAllBytes($stlPath, $ms.ToArray())
+  $s = State; $n0 = $s.doc.nodes.Count; $u0 = $s.doc.undoDepth
+  $okb = UiaClick ('Import' + [char]0x2026)
+  $dlg = [IntPtr]::Zero
+  for ($i = 0; $i -lt 40 -and $dlg -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 250; $dlg = [Inp]::FindDialog() }
+  Check 'Import... opens the native file dialog' ($okb -and $dlg -ne [IntPtr]::Zero)
+  if ($dlg -ne [IntPtr]::Zero) {
+    [Inp]::FocusDialog($dlg); [Inp]::TypeText($stlPath); [Inp]::Tap(0x0D)
+    $s = WaitState { param($s) $s.doc.nodes.Count -eq $n0 + 1 -and $s.tel.objects -eq $n0 + 1 } 10000
+    $mesh = $s.doc.nodes | Where-Object { $_.kind -eq 'mesh' } | Select-Object -First 1
+    Check 'importing an STL through the dialog adds one mesh node, as ONE undo step, and the renderer shows it' ($script:ok -and $null -ne $mesh -and $s.doc.undoDepth -eq $u0 + 1 -and $s.doc.assets.Count -ge 1) ("nodes $n0 -> $($s.doc.nodes.Count), objects $($s.tel.objects), assets $($s.doc.assets.Count), undo $u0 -> $($s.doc.undoDepth)")
+    $meshName = $mesh.name
+    $p = Obj $s $meshName; [Inp]::Click($p[0], $p[1])
+    $s = WaitState { param($s) $s.doc.selection.Count -eq 1 -and $s.doc.selection[0] -eq $mesh.id }
+    Check 'a real click on the imported mesh picks it (triangle-exact ray test)' ($script:ok) "selection=$($s.doc.selection -join ',')"
+    [Inp]::Tap(0x57)
+    $s = WaitState { param($s) $s.probe.gizmoMode -eq 1 }
+    $o = $s.probe.objects | Where-Object { $_.id -eq $mesh.id } | Select-Object -First 1
+    $h = $s.probe.handles[0]
+    $t0 = (Node $s $meshName).translation[0]; $uu = $s.doc.undoDepth
+    $dx = $h.px - $o.px; $dy = $h.py - $o.py; $len = [Math]::Max(1.0, [Math]::Sqrt($dx * $dx + $dy * $dy))
+    $h0 = Scr $s $h.px $h.py; $h1 = Scr $s ($h.px + $dx / $len * 60) ($h.py + $dy / $len * 60)
+    [Inp]::Drag($h0[0], $h0[1], $h1[0], $h1[1], 'left', 14)
+    $s = WaitState { param($s) $s.doc.undoDepth -gt $uu }
+    Check 'dragging the translate gizmo moves the mesh node (one undo step)' ($script:ok -and (Node $s $meshName).translation[0] -gt $t0 + 0.05) ("x $t0 -> $((Node $s $meshName).translation[0])")
+    [Inp]::Tap(0x51)
+    [Inp]::Chord(0x11, 0x5A)
+    $s = WaitState { param($s) $s.doc.undoDepth -eq $uu }
+    [Inp]::Chord(0x11, 0x5A)
+    $s = WaitState { param($s) $s.doc.nodes.Count -eq $n0 }
+    Check 'Ctrl+Z twice undoes the move and then the whole import' ($script:ok -and $s.tel.objects -eq $n0) ("nodes=$($s.doc.nodes.Count)")
+    [Inp]::Chord(0x11, 0x59); [Inp]::Chord(0x11, 0x59)
+    $s = WaitState { param($s) $s.doc.nodes.Count -eq $n0 + 1 -and $s.tel.objects -eq $n0 + 1 }
+    Check 'Ctrl+Y twice brings the mesh back with its asset' ($script:ok -and $s.doc.assets.Count -ge 1)
+  }
+  Remove-Item $stlPath -ErrorAction SilentlyContinue
+  # a real DAE from the owner's robot assets (skipped when the folder is not present)
+  $dae = Join-Path (Split-Path $PSScriptRoot -Parent) 'geometry-testing-files\AMR\meshes\sensors\LIDAR.dae'
+  if (Test-Path $dae) {
+    $s = State; $n1 = $s.doc.nodes.Count
+    [void](UiaClick ('Import' + [char]0x2026))
+    $dlg = [IntPtr]::Zero
+    for ($i = 0; $i -lt 40 -and $dlg -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 250; $dlg = [Inp]::FindDialog() }
+    if ($dlg -ne [IntPtr]::Zero) { [Inp]::FocusDialog($dlg); [Inp]::TypeText($dae); [Inp]::Tap(0x0D) }
+    $s = WaitState { param($s) $s.doc.nodes.Count -gt $n1 -and $s.tel.objects -eq $s.doc.nodes.Count } 20000
+    $daeNodes = @($s.doc.nodes | Where-Object { $_.kind -eq 'mesh' }).Count
+    Check 'a real DAE (LIDAR.dae) imports through the dialog and renders' ($script:ok -and $s.doc.nodes.Count -gt $n1) ("nodes $n1 -> $($s.doc.nodes.Count), objects $($s.tel.objects), mesh nodes $daeNodes")
+    [Inp]::Chord(0x11, 0x5A)
+    $s = WaitState { param($s) $s.doc.nodes.Count -eq $n1 }
+    Check 'one undo removes the whole imported DAE' ($script:ok)
+    [Inp]::Chord(0x11, 0x59)
+    $s = WaitState { param($s) $s.doc.nodes.Count -gt $n1 }
+  } else { Check 'real DAE available for the import test' $true 'geometry-testing-files not present; skipped' }
+
   # ---- toolbar buttons and inspector fields (real clicks via UI Automation coordinates)
   $n0 = $s.doc.nodes.Count
   $okb = UiaClick 'Box'

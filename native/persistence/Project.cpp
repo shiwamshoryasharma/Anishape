@@ -20,9 +20,17 @@ static std::vector<uint8_t> Bytes(const std::string& s) { return std::vector<uin
 std::vector<uint8_t> SerializeProject(const Document& doc) {
   Json manifest = Json::MakeObject();
   manifest.Set("format", "anishape").Set("schemaVersion", kSchemaVersion).Set("appVersion", "0.1.0-alpha.1");
-  manifest.Set("projectId", doc.meta.projectId).Set("name", doc.meta.name).Set("document", "document.json").Set("assets", Json::MakeArray());
+  Json assetList = Json::MakeArray();
+  std::vector<ArchiveEntry> entries;
+  for (const auto& id : doc.ReferencedAssets()) {
+    const auto bytes = doc.assets.at(id)->Serialize();
+    assetList.Push(Json::MakeObject().Set("id", id).Set("path", "assets/" + id + ".mesh").Set("kind", "mesh").Set("bytes", (uint64_t)bytes.size()));
+    entries.push_back({"assets/" + id + ".mesh", bytes});
+  }
+  manifest.Set("projectId", doc.meta.projectId).Set("name", doc.meta.name).Set("document", "document.json").Set("assets", std::move(assetList));
   manifest.Set("units", Json::MakeObject().Set("length", "m").Set("angle", "rad").Set("mass", "kg").Set("up", "Z").Set("handedness", "right"));
-  return WriteZip({{"manifest.json", Bytes(manifest.Dump())}, {"document.json", Bytes(doc.ToJson().Dump())}});
+  entries.insert(entries.begin(), {{"manifest.json", Bytes(manifest.Dump())}, {"document.json", Bytes(doc.ToJson().Dump())}});
+  return WriteZip(entries);
 }
 
 bool OpenProjectBytes(const std::vector<uint8_t>& bytes, Document* out, std::string* err) {
@@ -45,8 +53,21 @@ bool OpenProjectBytes(const std::vector<uint8_t>& bytes, Document* out, std::str
   if (ver < 1) return fail("unsupported schema version " + std::to_string(ver));
   Json d = Json::Parse(std::string_view((const char*)docE->data.data(), docE->data.size()), &perr);
   if (!perr.empty()) return fail("document.json is invalid: " + perr);
+  std::map<std::string, std::shared_ptr<const core::MeshAsset>> assets;
+  for (const Json& a : m["assets"].AsArray()) {
+    const std::string id = a["id"].AsString(), path = a["path"].AsString();
+    if (id.size() != 64 || path != "assets/" + id + ".mesh" || id.find_first_not_of("0123456789abcdef") != std::string::npos) return fail("manifest lists an invalid asset entry");
+    const ArchiveEntry* ae = nullptr;
+    for (auto& e : entries) if (e.name == path) ae = &e;
+    if (!ae) return fail("asset " + id + " is listed in the manifest but missing from the archive");
+    auto mesh = std::make_shared<core::MeshAsset>();
+    std::string merr;
+    if (!core::MeshAsset::Deserialize(ae->data.data(), ae->data.size(), mesh.get(), &merr)) return fail("asset " + id + ": " + merr);
+    if (mesh->id != id) return fail("asset " + id + " does not match its content hash (corrupt or tampered)");
+    assets.emplace(id, std::move(mesh));
+  }
   Document doc;
-  if (!Document::FromJson(d, &doc, &perr)) return fail("document.json: " + perr);
+  if (!Document::FromJson(d, &doc, &perr, &assets)) return fail("document.json: " + perr);
   if (m["projectId"].AsString() != doc.meta.projectId) return fail("manifest.projectId does not match the document");
   *out = std::move(doc);
   return true;

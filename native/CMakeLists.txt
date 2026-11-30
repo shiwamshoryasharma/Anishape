@@ -20,7 +20,7 @@ enable_testing()
 add_test(NAME viewport_selftest COMMAND viewport_selftest --png ${CMAKE_BINARY_DIR}/viewport.png --report ${CMAKE_BINARY_DIR}/viewport-report.json)
 
 # ---- M2: document, command API, persistence (platform-free core + Win32 persistence)
-add_library(anishape_core STATIC core/Document.cpp core/DocumentService.cpp)
+add_library(anishape_core STATIC core/Document.cpp core/DocumentService.cpp core/Mesh.cpp io/MeshImport.cpp io/GltfImport.cpp io/DaeImport.cpp)
 target_include_directories(anishape_core PUBLIC core)
 add_library(anishape_persistence STATIC persistence/Archive.cpp persistence/Project.cpp)
 target_link_libraries(anishape_persistence PUBLIC anishape_core)
@@ -34,3 +34,12 @@ add_test(NAME document_tests COMMAND document_tests)
 add_executable(save_kill_test tests/save_kill_test.cpp)
 target_link_libraries(save_kill_test PRIVATE anishape_persistence anishape_core)
 add_test(NAME save_kill_test COMMAND save_kill_test 40)
+
+# mesh importers (M3); real-asset checks run when geometry-testing-files exists next to the repo sources
+add_executable(mesh_tests tests/mesh_tests.cpp)
+target_link_libraries(mesh_tests PRIVATE anishape_core)
+target_compile_definitions(mesh_tests PRIVATE ANISHAPE_TEST_ASSETS="${CMAKE_SOURCE_DIR}/../geometry-testing-files")
+add_test(NAME mesh_tests COMMAND mesh_tests)
+
+add_executable(mesh_info tests/mesh_info.cpp)
+target_link_libraries(mesh_info PRIVATE anishape_core)

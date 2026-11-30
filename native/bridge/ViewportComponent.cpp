@@ -153,7 +153,14 @@ class ViewportHost : public std::enable_shared_from_this<ViewportHost> {
       auto arr = Json::MakeArray();
       for (const auto& so : r.Scene()) {
         float px = 0, py = 0;
-        if (!r.Project(so.position, &px, &py)) continue;
+        DirectX::XMFLOAT3 at = so.position;
+        if (so.shape == render::Shape::Mesh && so.mesh) {  // meshes: project the centre of their bounds
+          const auto& mb = *so.mesh;
+          DirectX::XMFLOAT3 c{(mb.boundsMin[0] + mb.boundsMax[0]) / 2 * so.size.x, (mb.boundsMin[1] + mb.boundsMax[1]) / 2 * so.size.y, (mb.boundsMin[2] + mb.boundsMax[2]) / 2 * so.size.z};
+          DirectX::XMStoreFloat3(&c, DirectX::XMVector3Rotate(DirectX::XMLoadFloat3(&c), DirectX::XMLoadFloat4(&so.rotation)));
+          at = {so.position.x + c.x, so.position.y + c.y, so.position.z + c.z};
+        }
+        if (!r.Project(at, &px, &py)) continue;
         arr.Push(Json::MakeObject().Set("id", bridge::UuidOf(so.id)).Set("px", (double)px).Set("py", (double)py));
       }
       o.Set("objects", std::move(arr));
@@ -558,6 +565,12 @@ struct AnishapeEngineModule {
   REACT_METHOD(DocCommand, L"docCommand")
   void DocCommand(std::string json, rn::ReactPromise<std::string>&& p) noexcept { p.Resolve(Doc().ExecuteJson(json).ToJson().Dump()); }
 
+  // Same command API, run on a worker thread: imports can take seconds and must not freeze the UI thread.
+  REACT_METHOD(DocCommandAsync, L"docCommandAsync")
+  void DocCommandAsync(std::string json, rn::ReactPromise<std::string>&& p) noexcept {
+    std::thread([p = std::move(p), json = std::move(json)]() mutable { p.Resolve(Doc().ExecuteJson(json).ToJson().Dump()); }).detach();
+  }
+
   REACT_METHOD(DocState, L"docState")
   void DocState(rn::ReactPromise<std::string>&& p) noexcept {
     auto r = DocRun("document.get");
@@ -577,6 +590,11 @@ struct AnishapeEngineModule {
   REACT_METHOD(ProjectSaveM, L"projectSave")
   void ProjectSaveM(std::string path, bool saveAs, rn::ReactPromise<std::string>&& p) noexcept {
     std::thread([p = std::move(p), path, saveAs]() mutable { p.Resolve(ProjectSave(path, saveAs)); }).detach();
+  }
+
+  REACT_METHOD(PickMeshFileM, L"pickMeshFile")
+  void PickMeshFileM(rn::ReactPromise<std::string>&& p) noexcept {
+    std::thread([p = std::move(p)]() mutable { p.Resolve(PickMeshFile()); }).detach();  // shows a dialog
   }
 
   REACT_METHOD(AutosaveNowM, L"autosaveNow")

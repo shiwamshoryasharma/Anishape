@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <set>
+
+#include "../io/MeshImport.h"
 
 namespace anishape::core {
 
@@ -18,6 +21,8 @@ struct DocumentService::Ctx {
   std::vector<Diagnostic> diags;
   std::string errCode, errMsg;
   Json errDetails;
+  std::shared_ptr<io::StagedImport> staged;  // scene.import: parsed BEFORE the document lock is taken
+  std::string stageErr, stageCode = "IMPORT_FAILED";
 };
 
 // ---------------------------------------------------------------- request / response JSON
@@ -156,9 +161,23 @@ bool ReadQuat(const Json& j, Quat* q) {
   *q = Normalized(raw);
   return true;
 }
+bool ParseImportOptions(const Json& p, io::ImportOptions* opt, std::string* err) {
+  if (p["path"].AsString().empty()) { *err = "path is required"; return false; }
+  if (p.Has("unitScale")) {
+    const double u = p["unitScale"].AsNumber(0);
+    if (!(u > 0 && u < 1e6)) { *err = "unitScale must be a positive number (metres per file unit)"; return false; }
+    opt->unitScale = u;
+  }
+  if (p.Has("upAxis")) {
+    const std::string u = p["upAxis"].AsString();
+    if (u == "Y" || u == "Z") opt->upAxis = u[0];
+    else if (!u.empty()) { *err = "upAxis must be \"Y\" or \"Z\""; return false; }
+  }
+  return true;
+}
 bool IsMutating(const std::string& t) {
   return t == "scene.node.create" || t == "scene.node.transform" || t == "scene.node.rename" || t == "scene.node.material" || t == "scene.node.reparent" ||
-         t == "scene.node.delete" || t == "project.rename";
+         t == "scene.node.delete" || t == "project.rename" || t == "scene.import";
 }
 
 }  // namespace
@@ -179,6 +198,16 @@ Response DocumentService::ExecuteJson(const std::string& json) {
 Response DocumentService::Execute(const Request& r) {
   Response out;
   std::vector<Event> events;
+  Ctx c;
+  if (r.type == "scene.import") {  // parsing can take seconds for large files: never while holding the document lock (the renderer reads snapshots)
+    io::ImportOptions opt;
+    if (!ParseImportOptions(r.payload, &opt, &c.stageErr)) c.stageCode = "VALIDATION_ERROR";
+    else {
+      const std::string f8 = r.payload["path"].AsString();
+      auto st = std::make_shared<io::StagedImport>();
+      if (io::ImportMeshFile(std::filesystem::path{std::u8string(f8.begin(), f8.end())}, opt, st.get(), &c.stageErr)) c.staged = std::move(st);
+    }
+  }
   {
     std::lock_guard l(mu_);
     out.requestId = r.requestId;
@@ -191,7 +220,6 @@ Response DocumentService::Execute(const Request& r) {
     }
     const Document before = doc_;  // restore point: a failed command never leaves partial edits
     const auto selBefore = selection_;
-    Ctx c;
     const bool ok = Dispatch(r, c, out);
     if (!ok) {
       doc_ = before;
@@ -258,6 +286,15 @@ bool DocumentService::Dispatch(const Request& r, Ctx& c, Response&) {
     Json sel = Json::MakeArray();
     for (auto& s : selection_) sel.Push(s);
     d.Set("selection", std::move(sel));
+    Json assets = Json::MakeArray();
+    for (const auto& id : doc_.ReferencedAssets()) {
+      const auto& a = *doc_.assets.at(id);
+      assets.Push(Json::MakeObject().Set("id", id).Set("name", a.name).Set("format", a.sourceFormat).Set("file", a.sourceFile)
+                      .Set("triangles", (uint64_t)a.TriangleCount()).Set("vertices", (uint64_t)a.VertexCount()).Set("materials", (uint64_t)a.materials.size())
+                      .Set("boundsMin", Json(Json::Array{a.boundsMin[0], a.boundsMin[1], a.boundsMin[2]}))
+                      .Set("boundsMax", Json(Json::Array{a.boundsMax[0], a.boundsMax[1], a.boundsMax[2]})));
+    }
+    d.Set("assets", std::move(assets));
     c.result = std::move(d);
     return true;
   }
@@ -324,9 +361,65 @@ bool DocumentService::Dispatch(const Request& r, Ctx& c, Response&) {
   }
 
   // ---- scene
+  if (t == "scene.import") {
+    if (!c.staged) return err(c.stageCode.c_str(), c.stageErr.empty() ? "import failed" : c.stageErr);
+    Vec3 base;
+    if (p.Has("translation") && !ReadV3(p["translation"], &base)) return err("VALIDATION_ERROR", "translation must be 3 finite numbers");
+    const io::StagedImport& st = *c.staged;
+    const std::string file8 = p["path"].AsString();
+    const std::filesystem::path fp{std::u8string(file8.begin(), file8.end())};
+    if (st.nodes.size() > 5000) return err("IMPORT_FAILED", "the file contains " + std::to_string(st.nodes.size()) + " mesh instances (limit 5000)");
+    for (const auto& a : st.assets) doc_.assets.emplace(a->id, std::const_pointer_cast<const MeshAsset>(a));
+    auto clip = [](std::string n) { if (n.empty()) n = "Mesh"; if (n.size() > 120) n.resize(120); return n; };
+    std::string rootId;
+    std::vector<std::string> made;
+    auto add = [&](Node n) {
+      Edit e;
+      e.id = n.id;
+      e.after = n;
+      e.indexAfter = (int)doc_.nodes.size();
+      made.push_back(n.id);
+      c.edits.push_back(std::move(e));
+      c.changed.push_back(n.id);
+      doc_.nodes.push_back(std::move(n));
+    };
+    const std::string stem = p["name"].IsString() && !p["name"].AsString().empty() ? p["name"].AsString() : st.name;
+    if (st.nodes.size() > 1) {
+      Node r;
+      r.kind = Kind::Frame;
+      r.id = NewUuid();
+      r.name = doc_.UniqueName(clip(stem));
+      r.translation = base;
+      rootId = r.id;
+      add(std::move(r));
+    }
+    for (const auto& sn : st.nodes) {
+      Node n;
+      n.kind = Kind::Mesh;
+      n.id = NewUuid();
+      n.name = doc_.UniqueName(clip(st.nodes.size() == 1 ? stem : sn.name));
+      n.parent = rootId;
+      n.translation = rootId.empty() ? Vec3{base.x + sn.translation.x, base.y + sn.translation.y, base.z + sn.translation.z} : sn.translation;
+      n.rotation = sn.rotation;
+      n.color = {1, 1, 1};  // tint: authored material colours show unchanged
+      n.asset = st.assets[(size_t)sn.asset]->id;
+      add(std::move(n));
+    }
+    std::string verr;
+    if (!doc_.Validate(&verr)) return err("VALIDATION_ERROR", verr);
+    for (const auto& w : st.warnings) c.diags.push_back({"warning", w, ""});
+    c.label = "Import " + fp.filename().string();
+    Json ids = Json::MakeArray();
+    for (auto& m : made) ids.Push(m);
+    c.result = Json::MakeObject().Set("rootId", rootId.empty() ? made[0] : rootId).Set("ids", std::move(ids)).Set("format", st.format)
+                   .Set("triangles", (uint64_t)st.triangles).Set("assets", (uint64_t)st.assets.size()).Set("warnings", (uint64_t)st.warnings.size());
+    c.mutated = true;
+    selection_ = {rootId.empty() ? made[0] : rootId};
+    return true;
+  }
   if (t == "scene.node.create") {
     Node n;
-    if (!KindFromName(p["kind"].AsString(), &n.kind)) return err("VALIDATION_ERROR", "kind must be box|cylinder|sphere|frame");
+    if (!KindFromName(p["kind"].AsString(), &n.kind) || n.kind == Kind::Mesh) return err("VALIDATION_ERROR", "kind must be box|cylinder|sphere|frame (meshes come from scene.import)");
     n.id = p.Has("id") ? p["id"].AsString() : NewUuid();
     if (!IsUuid(n.id) || doc_.Find(n.id)) return err("VALIDATION_ERROR", "id must be an unused UUID");
     n.name = p["name"].IsString() && !p["name"].AsString().empty() ? p["name"].AsString() : doc_.UniqueName(n.kind == Kind::Box ? "Box" : n.kind == Kind::Cylinder ? "Cylinder" : n.kind == Kind::Sphere ? "Sphere" : "Frame");

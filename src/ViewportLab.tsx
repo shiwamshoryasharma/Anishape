@@ -7,7 +7,7 @@ import AnishapeViewport from './native/AnishapeViewportNativeComponent';
 import {
   AdapterInfo, DocNode, DocState, DocumentEvent, RecoveryItem, ViewportEvent, ViewportTelemetry, autosaveNow, command, docCommand, docState, getAdapters,
   getTelemetry, launchArgs, nativeAvailable, onDocumentEvent, onViewportEvent, projectNew, projectOpen, projectSave, quitApp, recoveryDiscard, recoveryList,
-  recoveryRestore, tempDir, testMinimizeRestore, viewportProbe, windowGeometry, writeReport,
+  recoveryRestore, importMesh, pickMeshFile, tempDir, testMinimizeRestore, viewportProbe, windowGeometry, writeReport,
 } from './native/engine';
 import {C} from './theme';
 import {Btn, Chip, NumField, Row, Section} from './ui';
@@ -36,6 +36,7 @@ export default function ViewportLab() {
   const [gizmo, setGizmo] = useState<'none' | 'translate' | 'rotate' | 'scale'>('none');
   const [local, setLocal] = useState(false);
   const [recovery, setRecovery] = useState<RecoveryItem[]>([]);
+  const [busy, setBusy] = useState('');
   const [confirm, setConfirm] = useState<null | {kind: 'delete'; id: string; dependents: number} | {kind: 'discard'; next: 'new' | 'open'}>(null);
   const waiters = useRef<((e: ViewportEvent) => void)[]>([]);
   const vpRef = useRef<View>(null);
@@ -80,6 +81,19 @@ export default function ViewportLab() {
     refresh();
   };
   const withDiscardCheck = (next: 'new' | 'open', action: () => Promise<unknown>) => (doc?.dirty ? setConfirm({kind: 'discard', next}) : action().then(refresh));
+  const doImportPath = async (path: string) => {
+    setBusy(`Importing ${path.split(/[\\/]/).pop()}…`);
+    try {
+      const r = await importMesh(path);
+      if (r.ok) {
+        const w = (r.diagnostics as {message: string}[]).length;
+        push(`imported ${r.result.format.toUpperCase()}: ${r.result.triangles.toLocaleString()} triangles${w ? `, ${w} warning(s)` : ''}`);
+        (r.diagnostics as {message: string}[]).slice(0, 3).forEach(d => push(`warning: ${d.message}`));
+        command(ID, {type: 'viewport.frame'});
+      } else { push(`import failed: ${r.error?.message}`); }
+    } finally { setBusy(''); refresh(); }
+  };
+  const doImport = async () => { const p = await pickMeshFile(); if (p.ok && p.path) { await doImportPath(p.path); } };
   const doNew = async () => { await projectNew(); refresh(); };
   const doOpen = async () => { const r = await projectOpen(''); if (!r.ok && !r.cancelled) { push(`open failed: ${r.error}`); } refresh(); };
 
@@ -323,6 +337,7 @@ export default function ViewportLab() {
         <Chip text="M2" color={C.accent2} />
         <Text style={{color: C.dim, fontSize: 12}}>{doc?.meta.name ?? '...'}{doc?.dirty ? ' *' : ''}{doc?.path ? `  -  ${doc.path}` : ''}</Text>
         <View style={{flex: 1}} />
+        {busy ? <Text style={{color: C.warn, fontSize: 12}}>{busy}</Text> : null}
         <Text style={{color: C.faint, fontSize: 11.5}}>rev {doc?.revision ?? 0} · undo {doc?.undoDepth ?? 0} · redo {doc?.redoDepth ?? 0}</Text>
       </View>
       <View style={{flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingHorizontal: 12, paddingBottom: 8, alignItems: 'center'}}>
@@ -330,6 +345,7 @@ export default function ViewportLab() {
         <Btn compact label="Open…" onPress={() => withDiscardCheck('open', doOpen)} />
         <Btn compact label="Save" onPress={() => save(false)} />
         <Btn compact label="Save as…" onPress={() => save(true)} />
+        <Btn compact label="Import…" onPress={doImport} />
         <Btn compact label="Undo" disabled={!doc || doc.undoDepth === 0} onPress={() => cmd('history.undo')} />
         <Btn compact label="Redo" disabled={!doc || doc.redoDepth === 0} onPress={() => cmd('history.redo')} />
         <Btn compact label="Box" onPress={() => add('box')} />
@@ -377,7 +393,7 @@ export default function ViewportLab() {
               <Pressable key={n.id} accessibilityRole="button" accessibilityLabel={`Outliner ${n.name}`} onPress={() => cmd('scene.select', {ids: [n.id]})}
                 style={{height: 30, justifyContent: 'center', paddingLeft: 8 + depth * 14, borderRadius: 7, borderWidth: 1,
                   backgroundColor: doc?.selection[0] === n.id ? C.accent + '1c' : 'transparent', borderColor: doc?.selection[0] === n.id ? C.accent + '66' : 'transparent'}}>
-                <Text numberOfLines={1} style={{color: doc?.selection[0] === n.id ? C.text : C.dim, fontSize: 12.5}}>{n.kind === 'frame' ? '◇' : n.kind === 'sphere' ? '●' : n.kind === 'cylinder' ? '▮' : '■'}  {n.name}</Text>
+                <Text numberOfLines={1} style={{color: doc?.selection[0] === n.id ? C.text : C.dim, fontSize: 12.5}}>{n.kind === 'frame' ? '◇' : n.kind === 'mesh' ? '▲' : n.kind === 'sphere' ? '●' : n.kind === 'cylinder' ? '▮' : '■'}  {n.name}</Text>
               </Pressable>
             ))}
           </ScrollView>
@@ -394,6 +410,16 @@ export default function ViewportLab() {
                 style={{height: 30, borderRadius: 8, borderWidth: 1, borderColor: C.line, backgroundColor: '#ffffff08', color: C.text, paddingHorizontal: 10, paddingVertical: 0, fontSize: 13}} />
               <Row><Chip text={sel.kind} color={C.accent} />{sel.parent ? <Chip text="child" color={C.accent2} /> : null}</Row>
             </Section>
+            {sel.kind === 'mesh' && (() => {
+              const a = doc?.assets?.find(x => x.id === sel.asset);
+              return a ? (
+                <Section title="Mesh">
+                  <Text style={{color: C.text, fontSize: 12}}>{a.file || a.name} · {a.format.toUpperCase()}</Text>
+                  <Text style={{color: C.dim, fontSize: 11.5}}>{a.triangles.toLocaleString()} triangles · {a.vertices.toLocaleString()} vertices · {a.materials} material(s)</Text>
+                  <Text style={{color: C.dim, fontSize: 11.5}}>size {(a.boundsMax[0] - a.boundsMin[0]).toFixed(3)} × {(a.boundsMax[1] - a.boundsMin[1]).toFixed(3)} × {(a.boundsMax[2] - a.boundsMin[2]).toFixed(3)} m</Text>
+                </Section>
+              ) : null;
+            })()}
             <Section title="Position (m)">
               <Row>{['X', 'Y', 'Z'].map((ax, i) => (
                 <NumField key={ax} group="Position" label={ax} color={[C.x, C.y, C.z][i]} value={sel.translation[i]} onCommit={v => { const tr = [...sel.translation]; tr[i] = v; upd({translation: tr}); }} />))}</Row>

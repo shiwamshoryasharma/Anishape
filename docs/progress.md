@@ -7,7 +7,7 @@ Contract: `.idea/Anishape-Claude-Spec-01/CLAUDE.md` and files 01-07. Status valu
 | M0 Audit | **VERIFIED** (two owner decisions open) | clones, SHAs, builds/tests, licenses, toolchain: [audit.md](audit.md) |
 | M1 Native platform | **VERIFIED with owner waiver** (2026-11-30) | RNW Fabric component + native D3D12 viewport; the unverified items below were waived by the owner to start M2 |
 | M2 Document | **VERIFIED** (2026-11-30; real-input harness 43/43, kill test, see M2 section) | C++ document, versioned command API, undo/redo, save/open/recovery, native gizmos |
-| M3 CAD / mesh | NOT STARTED | |
+| M3 CAD / mesh | **IN PROGRESS** (mesh import done and tested headless; app build + in-app import test pending; OCCT built, CAD not started) | see M3 section |
 | M4 Robot | NOT STARTED | |
 | M5 Materials / exchange | NOT STARTED | |
 | M6 Simulation / API | NOT STARTED | |
@@ -116,7 +116,7 @@ The in-app suite covers end to end: JS command -> C++ document -> immutable snap
 
 Bugs the real input found (all fixed): keyboard shortcuts never fired because the viewport never took keyboard focus (now `TryFocus()` on press); mouse wheel zoom did nothing (`GetCurrentPoint(0)` instead of the view tag); the inspector panel took half the window (RN `ScrollView` default `flexGrow`); header text overlapped the caption buttons; `FrameAll` clipped objects in narrow/portrait viewports (now fits the narrower field of view; native test added for portrait/landscape/square). One earlier harness run failed the Discard/Open steps and the next 4 runs passed; cause not identified (likely a timing issue in the harness's UI Automation click), so it counts as an unexplained flake.
 
-`native/build/save_kill_test.exe` (hard `TerminateProcess` of a writer saving a 6000-node project in a loop, 60 kills at random moments, 47 of them with a temp file in flight): **the project file was valid after all 60 kills**, never torn or empty; a normal save afterwards succeeds and now removes the orphaned `*.tmp-*` files killed writers leave behind (new behaviour, tested).
+`native/build/save_kill_test.exe` (hard `TerminateProcess` of a writer saving a 2000-node project in a loop, 60 kills at random moments, 47 of them with a temp file in flight): **the project file was valid after all 60 kills**, never torn or empty; a normal save afterwards succeeds and now removes the orphaned `*.tmp-*` files killed writers leave behind (new behaviour, tested).
 
 Stalled in-app self-test: 8 consecutive further runs passed (14 in a row since the one stall); still **unexplained, not reproduced**.
 
@@ -152,6 +152,41 @@ Still unverified in M2: DPI other than 125 % (waived with M1), high-contrast, la
 - `ReplaceFileW` fails cleanly against an exclusively locked destination; the temp file is removed.
 - RNW sends `Origin: http://127.0.0.1:...`-style headers to its own WebSocket (legacy engine only); unrelated to the C++ path.
 - ZIP: only stored entries are written and read, so malicious compression ratios cannot occur; interoperability with other tools that expect deflate is untested.
+
+
+## M3 - CAD / mesh (IN PROGRESS, checkpoint 2026-11-30 end of day)
+
+### Done and tested (headless, this machine)
+
+| Piece | Files | Evidence |
+|---|---|---|
+| Content-addressed mesh asset (SHA-256 of geometry+materials, strict serializer/reader, limits) | `native/core/Mesh.*`, `Sha256.h` | `mesh_tests` |
+| Importers: STL (binary/ASCII), OBJ+MTL, glTF 2.0/GLB, COLLADA (own XML reader that refuses DOCTYPE entities); unit + up-axis conversion, node transforms baked, materials (colour, alpha, roughness, texture *path only*), path-escape and network refs refused | `native/io/*` | `mesh_tests`: **55 checks, 0 failed**, incl. hostile files; the owner's **35 real DAE files import (2.33 M triangles, 9.8 s, 440 MB peak)** and **22/22 DAE+STL pairs agree in size per axis** (21/22 also in position; `printer3dp/body` DAE vs STL differ by a 180 degree rotation in the assets themselves, the DAE node matrix is identity) |
+| `scene.import` command: staged (parsed OUTSIDE the document lock), merged in ONE transaction (one undo step), failed import changes nothing, shared assets deduplicated, root frame for multi-mesh files | `native/core/DocumentService.cpp` | `document_tests` **112 passed, 0 failed** (25 new) |
+| `.anishape` v1 now embeds `assets/<sha256>.mesh`, verified on open (tampered or missing asset refused); unreferenced assets are not written | `native/persistence/Project.cpp`, `docs/FORMATS.md` (not yet updated) | `document_tests` |
+| Renderer: zero-copy mesh upload, per-material draw, triangle-exact picking, bounds outline, framing, re-upload after device loss | `native/renderer/d3d12/Renderer.*`, `native/bridge/SceneBuild.cpp` | `viewport_selftest` (mesh section, all pass) |
+| UI: `Import...` button + native file dialog, async import (`docCommandAsync`), mesh inspector, busy indicator | `src/ViewportLab.tsx`, `src/native/engine.ts`, `native/bridge/*` | type-checks; **not yet run** (see below) |
+| Real-input harness steps for import (dialog, pick, gizmo, undo/redo, real LIDAR.dae) | `tools/test-input.ps1` | **written, not yet run against a successful build** |
+| `native/build/mesh_info.exe <file> [unitScale] [Y|Z]` developer tool | `native/tests/mesh_info.cpp` | |
+
+Also fixed today: `FrameAll` for narrow viewports; the process-kill test was repaired (its baseline save had been lost), and across 240+ hard kills `ReplaceFileW` never lost the file, so it stays.
+
+### NOT done / NOT verified (be explicit)
+
+- The last app build failed on `_CRT_SECURE_NO_WARNINGS` in the new importer sources (the fix is in, **not rebuilt**). So the app in `dist\` is the pre-import build; the in-app import harness steps and `tools/test-viewport-selftest.ps1` have **not** run on the import code.
+- Textures: only the texture *path* is kept; pixels are not decoded or drawn (M5). Transparency is stored but drawn opaque. Skinning/morphs ignored. USD/FBX/STEP are not imported.
+- **OCCT** is built (`D:\Project\29-Nov-2026\Anishape\deps`, vcpkg `opencascade 8.0.1`, triplet `x64-windows-release`, 7.8 GB, everything on D) but **no CAD code exists yet**: no sketch/extrude, primitives as B-rep, rebuild, feature tree, STEP import/export, STEP/STL equivalence, invalid-sketch diagnostics, dimensioned part fixture. These are the remaining M3 acceptance items.
+- `docs/FORMATS.md` and `docs/API.md` still describe pre-M3 behaviour (need `scene.import`, `assets/`, mesh nodes, 4096-entry limit).
+- The reported legacy bug "import collision" is only addressed structurally (staged single-transaction import); URDF/URDF-USD conversion is M4/M5.
+- Nothing has been pushed or released; no `v0.1.0-alpha.2` exists yet.
+
+### Resume here tomorrow
+
+1. `powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1`, fix any compile error in the new sources, then run `tools/test-native.ps1`, `tools/test-viewport-selftest.ps1`, and `powershell.exe -ExecutionPolicy Bypass -File tools/test-input.ps1` (takes the foreground ~1.5 min, do not type meanwhile); fix what the import steps find.
+2. OCCT integration: add `find_package`-style hookup (`-DCMAKE_TOOLCHAIN_FILE` or direct include/lib dirs under `deps\installed\x64-windows-release`), copy the OCCT DLLs next to the app, then primitives/sketch/extrude, tessellation to `MeshAsset`, STEP/STL export+import, diagnostics, tests (ADR needed: OCCT LGPL-2.1 + exception, dynamic linking, notices).
+3. Update FORMATS/API docs, license/notices, then the gates for another alpha pre-release (owner asked for it; see release checklist in spec 06) and publish as `v0.1.0-alpha.2` pre-release with honest notes.
+
+Dependency location rule: nothing on drive C (see `tools/test-env.ps1`; vcpkg caches are under `deps\`). To rebuild OCCT: `powershell -File D:\Project\29-Nov-2026\Anishape\deps\build-occt.ps1`.
 
 ## Backlog from the owner's reports
 

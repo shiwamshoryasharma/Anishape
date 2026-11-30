@@ -361,6 +361,101 @@ int main() {
     CHECK(std::abs(back.t.x - cn->translation.x) < 1e-9 && std::abs(back.t.y - cn->translation.y) < 1e-9 && std::abs(back.q.w - cn->rotation.w) < 1e-9, "world -> local is the exact inverse (gizmo commits land correctly)");
   }
 
+  printf("== mesh import (scene.import): one transaction, assets saved and verified\n");
+  {
+    // fixtures: a unit-cube binary STL and a two-instance glTF (external .bin)
+    static const float cube[8][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}};
+    static const int tri[12][3] = {{0, 2, 1}, {0, 3, 2}, {4, 5, 6}, {4, 6, 7}, {0, 1, 5}, {0, 5, 4}, {1, 2, 6}, {1, 6, 5}, {2, 3, 7}, {2, 7, 6}, {3, 0, 4}, {3, 4, 7}};
+    std::vector<uint8_t> stl(80, ' ');
+    const uint32_t n12 = 12;
+    stl.insert(stl.end(), (const uint8_t*)&n12, (const uint8_t*)&n12 + 4);
+    for (auto& t : tri) {
+      stl.insert(stl.end(), 12, 0);
+      for (int k = 0; k < 3; ++k) stl.insert(stl.end(), (const uint8_t*)cube[t[k]], (const uint8_t*)cube[t[k]] + 12);
+      stl.insert(stl.end(), 2, 0);
+    }
+    const fs::path stlPath = dir / "cube.stl";
+    WriteAll(stlPath, stl);
+    DocumentService s;
+    const uint64_t rev0 = s.Revision();
+    auto r = s.Execute(Req(s, "scene.import", Json::MakeObject().Set("path", stlPath.string())));
+    CHECK(r.ok && s.Snapshot()->nodes.size() == 1 && s.Snapshot()->nodes[0].kind == Kind::Mesh && s.Snapshot()->assets.size() == 1, "importing an STL creates one mesh node and one asset");
+    CHECK(r.ok && (int)r.result["triangles"].AsNumber() == 12 && s.UndoDepth() == 1 && s.Revision() == rev0 + 1, "one command, one undo step, one revision");
+    CHECK(s.Selection().size() == 1, "the imported node is selected");
+    CHECK(s.Execute(Req(s, "history.undo", Json::MakeObject())).ok && s.Snapshot()->nodes.empty(), "undo removes the imported node");
+    CHECK(s.Execute(Req(s, "history.redo", Json::MakeObject())).ok && s.Snapshot()->nodes.size() == 1 && s.Snapshot()->assets.count(s.Snapshot()->nodes[0].asset) == 1, "redo restores it with its asset");
+    auto r2 = s.Execute(Req(s, "scene.import", Json::MakeObject().Set("path", stlPath.string()).Set("translation", V(5, 0, 0))));
+    CHECK(r2.ok && s.Snapshot()->nodes.size() == 2 && s.Snapshot()->assets.size() == 1, "importing the same file again reuses the asset (content-addressed)");
+    CHECK(std::abs(s.Snapshot()->nodes[1].translation.x - 5.0) < 1e-9, "translation option places the second copy");
+
+    const auto before = s.Snapshot()->Hash();
+    const uint64_t revBefore = s.Revision();
+    auto bad = s.Execute(Req(s, "scene.import", Json::MakeObject().Set("path", (dir / "missing.stl").string())));
+    CHECK(!bad.ok && bad.errorCode == "IMPORT_FAILED" && s.Snapshot()->Hash() == before && s.Revision() == revBefore, "a failed import leaves the document and revision untouched");
+    WriteAll(dir / "junk.stl", {'s', 'o', 'l', 'i', 'd', ' ', 'x', '\n', 'v', 'e', 'r', 't', 'e', 'x', ' ', '1'});
+    auto junk = s.Execute(Req(s, "scene.import", Json::MakeObject().Set("path", (dir / "junk.stl").string())));
+    CHECK(!junk.ok && s.Snapshot()->Hash() == before, "a malformed file is refused with a message and changes nothing");
+    auto stale = s.Execute(Req(s, "scene.import", Json::MakeObject().Set("path", stlPath.string()), (int64_t)revBefore - 1));
+    CHECK(!stale.ok && stale.errorCode == "REVISION_CONFLICT", "a stale expectedRevision is rejected for imports too");
+    CHECK(!s.Execute(Req(s, "scene.node.create", Json::MakeObject().Set("kind", "mesh"))).ok, "meshes cannot be created without an asset");
+    CHECK(!s.Execute(Req(s, "scene.import", Json::MakeObject().Set("path", stlPath.string()).Set("unitScale", -1))).ok, "invalid unitScale refused");
+
+    // two-instance glTF -> root frame + 2 mesh nodes sharing ONE asset, still ONE undo step
+    float pos[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+    uint16_t ind[3] = {0, 1, 2};
+    std::vector<uint8_t> bin((const uint8_t*)pos, (const uint8_t*)pos + 36);
+    bin.insert(bin.end(), (const uint8_t*)ind, (const uint8_t*)ind + 6);
+    bin.insert(bin.end(), 2, 0);
+    WriteAll(dir / "two.bin", bin);
+    const std::string gl = R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1]}],"nodes":[{"mesh":0,"name":"left"},{"mesh":0,"name":"right","translation":[2,0,0]}],)"
+                           R"("meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}],)"
+                           R"("bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":6}],"buffers":[{"byteLength":44,"uri":"two.bin"}]})";
+    WriteAll(dir / "two.gltf", std::vector<uint8_t>(gl.begin(), gl.end()));
+    DocumentService g;
+    auto gr = g.Execute(Req(g, "scene.import", Json::MakeObject().Set("path", (dir / "two.gltf").string())));
+    CHECK(gr.ok && g.Snapshot()->nodes.size() == 3 && g.Snapshot()->nodes[0].kind == Kind::Frame && g.Snapshot()->assets.size() == 1, "glTF with two instances -> a root frame, two mesh children, one shared asset");
+    CHECK(g.Snapshot()->nodes[1].parent == g.Snapshot()->nodes[0].id && g.Snapshot()->nodes[2].parent == g.Snapshot()->nodes[0].id && g.UndoDepth() == 1, "children hang under the root; the whole import is one undo step");
+    CHECK(g.Execute(Req(g, "history.undo", Json::MakeObject())).ok && g.Snapshot()->nodes.empty(), "one undo removes the frame and both meshes");
+
+    // render scene: meshes are shared zero-copy and render ids are stable
+    auto scene = anishape::bridge::BuildScene(*s.Snapshot());
+    CHECK(scene.size() == 2 && scene[0].shape == anishape::render::Shape::Mesh && scene[0].mesh && scene[0].mesh == scene[1].mesh && scene[0].mesh->indexCount == 36, "both cubes share one render mesh (36 indices)");
+    CHECK(scene[0].mesh->positions == s.Snapshot()->assets.begin()->second->positions.data(), "the renderer reads the asset's memory directly (no copy)");
+
+    // save / open: assets are embedded and verified by content hash
+    const fs::path proj = dir / "mesh.anishape";
+    std::string e;
+    CHECK(SaveProject(proj, *s.Snapshot(), &e), "project with meshes saves");
+    Document back;
+    CHECK(OpenProject(proj, &back, &e) && back.nodes == s.Snapshot()->nodes && back.assets.size() == 1, "reopened project has the same nodes and its asset");
+    CHECK(back.assets.begin()->second->id == s.Snapshot()->assets.begin()->second->id && std::abs(back.assets.begin()->second->Volume() - 1.0) < 1e-6, "asset content survives the round trip (id equal, volume 1)");
+    std::vector<ArchiveEntry> entries;
+    const auto zipBytes = ReadAll(proj);
+    CHECK(ReadZip(zipBytes.data(), zipBytes.size(), &entries, &e), "archive reads");
+    bool hasAsset = false;
+    for (auto& en : entries) hasAsset = hasAsset || en.name.rfind("assets/", 0) == 0;
+    CHECK(hasAsset, "the archive contains assets/<sha256>.mesh");
+    auto tampered = entries;
+    for (auto& en : tampered) if (en.name.rfind("assets/", 0) == 0) en.data[en.data.size() / 2] ^= 0x5A;
+    auto tb = WriteZip(tampered);
+    Document dd;
+    CHECK(!OpenProjectBytes(tb, &dd, &e), "a modified asset is refused (content hash mismatch or invalid data)");
+    auto dropped = entries;
+    dropped.erase(std::remove_if(dropped.begin(), dropped.end(), [](const ArchiveEntry& a) { return a.name.rfind("assets/", 0) == 0; }), dropped.end());
+    auto db = WriteZip(dropped);
+    CHECK(!OpenProjectBytes(db, &dd, &e), "an asset listed in the manifest but missing from the archive is refused");
+    // unreferenced assets (e.g. after undo) are not written
+    DocumentService u;
+    u.Execute(Req(u, "scene.import", Json::MakeObject().Set("path", stlPath.string())));
+    u.Execute(Req(u, "history.undo", Json::MakeObject()));
+    const auto emptyBytes = SerializeProject(*u.Snapshot());
+    std::vector<ArchiveEntry> ee;
+    ReadZip(emptyBytes.data(), emptyBytes.size(), &ee, &e);
+    bool leaked = false;
+    for (auto& en : ee) leaked = leaked || en.name.rfind("assets/", 0) == 0;
+    CHECK(!leaked && u.Snapshot()->assets.size() == 1, "an asset orphaned by undo stays in memory for redo but is not saved");
+  }
+
   std::error_code ec;
   fs::remove_all(dir, ec);
   printf("\n%s: %d passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
