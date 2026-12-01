@@ -189,6 +189,37 @@ int main() {
     CHECK(!s.Execute(Req(s, "scene.select", Json::MakeObject().Set("ids", Json(Json::Array{NewUuid()})))).ok, "selecting an unknown id is rejected");
   }
 
+  printf("== duplicate and visibility\n");
+  {
+    DocumentService s;
+    std::string a = Create(s, "box");
+    std::string b = s.Execute(Req(s, "scene.node.create", Json::MakeObject().Set("kind", "sphere").Set("parentId", a))).result["id"].AsString();
+    const size_t depth = s.UndoDepth();
+    const uint64_t h0 = s.Snapshot()->Hash();
+    auto d = s.Execute(Req(s, "scene.node.duplicate", Json::MakeObject().Set("id", a)));
+    const auto snap = s.Snapshot();
+    const std::string na = d.result["id"].AsString();
+    CHECK(d.ok && snap->nodes.size() == 4 && na != a && snap->Find(na) && snap->Find(na)->name != snap->Find(a)->name, "duplicate copies the node and its child with fresh ids and unique names");
+    const Node* ca = snap->Find(na);
+    std::string cb;
+    for (const auto& n : snap->nodes) if (n.parent == na) cb = n.id;
+    CHECK(!cb.empty() && cb != b && ca->translation.x == snap->Find(a)->translation.x + 0.25, "the child is re-parented to the copy; the copy is offset");
+    CHECK(s.Selection().size() == 1 && s.Selection()[0] == na, "the copy becomes the selection");
+    CHECK(s.UndoDepth() == depth + 1, "duplicate (with children) is one undo step");
+    s.Execute(Req(s, "history.undo", Json()));
+    CHECK(s.Snapshot()->Hash() == h0, "undo removes the copy exactly");
+    CHECK(!s.Execute(Req(s, "scene.node.duplicate", Json::MakeObject().Set("id", NewUuid()))).ok, "duplicating an unknown node is rejected");
+
+    auto hid = s.Execute(Req(s, "scene.node.visibility", Json::MakeObject().Set("id", a).Set("visible", false)));
+    CHECK(hid.ok && !s.Snapshot()->Find(a)->visible, "hide a node");
+    Document back;
+    std::string e;
+    CHECK(Document::FromJson(s.Snapshot()->ToJson(), &back, &e) && !back.Find(a)->visible && back.Find(b)->visible, "visibility round-trips through JSON (only the hidden node is marked)");
+    CHECK(!s.Execute(Req(s, "scene.node.visibility", Json::MakeObject().Set("id", a))).ok, "visibility needs an explicit true/false");
+    s.Execute(Req(s, "history.undo", Json()));
+    CHECK(s.Snapshot()->Find(a)->visible, "undo shows it again");
+  }
+
   printf("== transactions and bounded history\n");
   {
     DocumentService s;

@@ -3,6 +3,7 @@
 
 #include "pch.h"
 #include "AnishapeStudio.h"
+#include <algorithm>
 
 #include "AutolinkedNativeModules.g.h"
 
@@ -156,7 +157,12 @@ static int RunApp(HINSTANCE instance) {
   // Get the AppWindow so we can configure its initial title and size
   auto appWindow{reactNativeWin32App.AppWindow()};
   appWindow.Title(L"Anishape");
-  appWindow.Resize({1500, 880}); // physical px: fits a 1080p screen at up to 125% scaling
+  {  // physical px: up to 1500x880, never larger than the work area (taskbar excluded), centred so the status bar is always on screen
+    using namespace winrt::Microsoft::UI::Windowing;
+    const auto work = DisplayArea::GetFromWindowId(appWindow.Id(), DisplayAreaFallback::Nearest).WorkArea();
+    const int32_t w = (std::min)(1500, work.Width - 24), h = (std::min)(880, work.Height - 24);
+    appWindow.MoveAndResize({work.X + (work.Width - w) / 2, work.Y + (work.Height - h) / 2, w, h});
+  }
   // Web-app look: no native title bar, our React UI draws it. System caption buttons stay (snap layouts, a11y).
   auto titleBar{appWindow.TitleBar()};
   titleBar.ExtendsContentIntoTitleBar(true);
@@ -167,7 +173,7 @@ static int RunApp(HINSTANCE instance) {
   titleBar.ButtonForegroundColor(fg);
   titleBar.ButtonHoverBackgroundColor(hover);
   titleBar.ButtonHoverForegroundColor(winrt::Windows::UI::Color{255, 255, 255, 255});
-  const bool lab = wcsstr(GetCommandLineW(), L"--viewport-lab") != nullptr;
+  const bool lab = wcsstr(GetCommandLineW(), L"--legacy") == nullptr;  // the native workbench is the default; --legacy starts the alpha-1 studio
   if (!lab) StartEngine(appDirectory);
 
   // Get the ReactViewOptions so we can set the initial RN component to load

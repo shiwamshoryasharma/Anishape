@@ -8,7 +8,7 @@ A ZIP archive (stored entries only):
 manifest.json              { "format": "anishape", "schemaVersion": 1, "appVersion", "projectId", "name", "document": "document.json",
                              "assets": [ {"id": "<sha256>", "path": "assets/<sha256>.mesh", "kind": "mesh", "bytes": n} ], "units": {...} }
 document.json              { "meta": {projectId, name}, "nodes": [ {id, name, parent|null, kind, translation[3], rotation[4], scale[3], color[3],
-                             roughness, metallic, asset?, feature?} ] }
+                             roughness, metallic, asset?, feature?, visible? (only written when false)} ] }
 assets/<sha256>.mesh       one triangle mesh per file (own binary format "ANMESH01", see below)
 ```
 

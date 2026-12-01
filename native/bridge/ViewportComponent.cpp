@@ -4,6 +4,8 @@
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Microsoft.ReactNative.Composition.Input.h>
+#include <psapi.h>
+#pragma comment(lib, "psapi.lib")
 #include <cstdarg>
 #include <cstdio>
 
@@ -22,6 +24,14 @@
 #include "DocumentBridge.h"
 #include "SceneBuild.h"
 #include <winrt/Microsoft.Graphics.DirectX.h>
+
+/// Private bytes of this process in MB (what the process has committed for itself, not shared system DLL pages).
+uint64_t ProcessPrivateMB() {
+  PROCESS_MEMORY_COUNTERS_EX pmc{};
+  pmc.cb = sizeof(pmc);
+  return GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)) ? (uint64_t)(pmc.PrivateUsage >> 20) : 0;
+}
+
 
 namespace rn = winrt::Microsoft::ReactNative;
 namespace comp = winrt::Microsoft::UI::Composition;
@@ -103,6 +113,9 @@ class ViewportHost : public std::enable_shared_from_this<ViewportHost> {
   ~ViewportHost() { Stop(); CloseHandle(wake_); }
 
   void Start() { thread_ = std::thread([this] { Run(); }); }
+  /// Gives keyboard focus back to the viewport after a toolbar/panel action, so the shortcuts (Ctrl+Z, W/E/R, Del...) keep working.
+  void SetFocusFn(std::function<void()> f) { focusFn_ = std::move(f); }
+  void FocusView() { if (auto f = focusFn_) ui_.TryEnqueue([f] { f(); }); }
   void Stop() {
     stop_ = true;
     if (wake_) SetEvent(wake_);
@@ -339,16 +352,26 @@ class ViewportHost : public std::enable_shared_from_this<ViewportHost> {
         dx.Shutdown();
         if (!dx.Init(r.AdapterLuid(), &e)) { EmitToJs("{\"type\":\"error\",\"message\":\"D3D11 interop: " + e + "\"}"); return; }
       }
-      if (!dx.OpenShared(r.CreateSharedTargetHandle(), &e)) { EmitToJs("{\"type\":\"error\",\"message\":\"shared texture: " + e + "\"}"); return; }
+      bool dxRebuilt = false;
+      if (!dx.OpenShared(r.CreateSharedTargetHandle(), &e)) {
+        // The D3D11 side can be removed (driver reset) while the D3D12 device is fine: rebuild it and retry once instead of leaving a black viewport.
+        std::string e2;
+        dx.Shutdown();
+        if (!dx.Init(r.AdapterLuid(), &e2) || !dx.OpenShared(r.CreateSharedTargetHandle(), &e2)) {
+          EmitToJs("{\"type\":\"error\",\"message\":\"shared texture: " + e + " (rebuild failed: " + e2 + ")\"}");
+          return;
+        }
+        dxRebuilt = true;
+      }
       {
         std::lock_guard l(mu_);
         d3d11Device_ = dx.Device();
         targetW_ = dx.Width();
         targetH_ = dx.Height();
-        if (recovered) { ++deviceGen_; surfaceInterop_ = nullptr; }
+        if (recovered || dxRebuilt) { ++deviceGen_; surfaceInterop_ = nullptr; }
       }
       PostBind();
-      if (recovered) EmitToJs("{\"type\":\"deviceRecreated\"}");
+      if (recovered || dxRebuilt) EmitToJs("{\"type\":\"deviceRecreated\"}");
     };
     r.onTargetRecreated = retarget;
     { std::lock_guard l(mu_); ++deviceGen_; }
@@ -397,7 +420,8 @@ class ViewportHost : public std::enable_shared_from_this<ViewportHost> {
                  r.Camera().orthographic ? "true" : "false");
         std::string tj = buf;
         tj.pop_back();
-        tj += R"(,"objects":)" + std::to_string(r.Scene().size()) + R"(,"docRevision":)" + std::to_string(Doc().Revision()) + R"(,"gizmo":)" + std::to_string((int)r.GetGizmoMode()) + "}";
+        tj += R"(,"objects":)" + std::to_string(r.Scene().size()) + R"(,"docRevision":)" + std::to_string(Doc().Revision()) + R"(,"gizmo":)" + std::to_string((int)r.GetGizmoMode()) +
+              R"(,"ramMB":)" + std::to_string(ProcessPrivateMB()) + R"(,"gizmoLocal":)" + (r.GizmoLocal() ? "true" : "false") + R"(,"grid":)" + (r.showGrid ? "true" : "false") + "}";
         std::lock_guard l(mu_);
         telemetryJson_ = tj;
       }
@@ -415,6 +439,7 @@ class ViewportHost : public std::enable_shared_from_this<ViewportHost> {
   comp::CompositionDrawingSurface surface_{nullptr};
   uint32_t boundGen_ = 0;  // UI thread only
   std::thread thread_;
+  std::function<void()> focusFn_;
   HANDLE wake_ = nullptr;
   std::atomic<bool> stop_{false}, dirty_{false}, sizeValid_{false}, forceSync_{false};
   uint64_t dragRev_ = 0;
@@ -462,6 +487,19 @@ void DeleteSelection() {
   auto r = DocRun("scene.node.delete", Json::MakeObject().Set("id", sel[0]), true);
   if (!r.ok && r.errorCode == "HAS_DEPENDENTS")  // the UI asks for confirmation, then re-sends with cascade:true
     EmitDoc("{\"type\":\"deleteBlocked\",\"id\":\"" + sel[0] + "\",\"dependents\":" + std::to_string(r.details["dependentIds"].AsArray().size()) + "}");
+}
+
+void ApplyPreset(Renderer& r, const std::string& pr) {
+  auto& c = r.Camera();
+  if (pr == "front") { c.yaw = -1.5707963f; c.pitch = 0.f; }
+  else if (pr == "right") { c.yaw = 0.f; c.pitch = 0.f; }
+  else if (pr == "top") { c.yaw = -1.5707963f; c.pitch = 1.5f; }
+  else { c.yaw = -0.8f; c.pitch = 0.5f; }
+}
+
+void DuplicateSelection() {
+  auto sel = Doc().Selection();
+  if (!sel.empty()) DocRun("scene.node.duplicate", Json::MakeObject().Set("id", sel[0]), true);
 }
 
 void WireInput(const rn::ComponentView& view, ViewState* st) {
@@ -532,7 +570,15 @@ void WireInput(const rn::ComponentView& view, ViewState* st) {
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0, shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     auto mode = [&](render::GizmoMode m) { st->host->Post([m](Renderer& r) { r.GizmoCancel(); r.SetGizmoMode(m); }); a.Handled(true); };
     switch (a.Key()) {
-      case K::F: st->host->Post([](Renderer& r) { r.FrameAll(); }); a.Handled(true); break;
+      case K::F: st->host->Post([shift](Renderer& r) { r.Frame(shift ? 0 : r.Selected()); }); a.Handled(true); break;  // selection if any, Shift+F = everything
+      case K::Number1: case K::NumberPad1: st->host->Post([](Renderer& r) { ApplyPreset(r, "front"); }); a.Handled(true); break;
+      case K::Number3: case K::NumberPad3: st->host->Post([](Renderer& r) { ApplyPreset(r, "right"); }); a.Handled(true); break;
+      case K::Number7: case K::NumberPad7: st->host->Post([](Renderer& r) { ApplyPreset(r, "top"); }); a.Handled(true); break;
+      case K::Number0: case K::NumberPad0: st->host->Post([](Renderer& r) { ApplyPreset(r, "iso"); }); a.Handled(true); break;
+      case K::D: if (ctrl) { DuplicateSelection(); a.Handled(true); } break;
+      case K::N: if (ctrl) { EmitDoc("{\"type\":\"shortcut\",\"name\":\"new\"}"); a.Handled(true); } break;
+      case K::O: if (ctrl) { EmitDoc("{\"type\":\"shortcut\",\"name\":\"open\"}"); a.Handled(true); } break;
+      case K::I: if (ctrl) { EmitDoc("{\"type\":\"shortcut\",\"name\":\"import\"}"); a.Handled(true); } break;
       case K::Home: st->host->Post([](Renderer& r) { r.Camera() = render::OrbitCamera{}; }); a.Handled(true); break;
       case K::Q: if (!ctrl) mode(render::GizmoMode::None); break;
       case K::W: if (!ctrl) mode(render::GizmoMode::Translate); break;
@@ -671,6 +717,20 @@ struct AnishapeEngineModule {
     }).detach();
   }
 
+  /// Starts the alpha-1 studio (its own Rust engine) as a separate process: `AnishapeStudio.exe --legacy`.
+  REACT_METHOD(LaunchLegacy, L"launchLegacy")
+  void LaunchLegacy(rn::ReactPromise<std::string>&& p) noexcept {
+    wchar_t exe[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) { p.Resolve(R"({"ok":false,"error":"cannot locate the executable"})"); return; }
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --legacy";
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { p.Resolve(R"({"ok":false,"error":"CreateProcess failed"})"); return; }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    p.Resolve(R"({"ok":true})");
+  }
+
   REACT_METHOD(Quit, L"quit")
   void Quit() noexcept {
     if (wcsstr(GetCommandLineW(), L"--selftest") || wcsstr(GetCommandLineW(), L"--inputtest")) ExitProcess(0);  // only in test modes
@@ -722,15 +782,15 @@ struct AnishapeEngineModule {
     const std::string type = winrt::to_string(obj.GetNamedString(L"type", L""));
     if (type == "camera.preset") {
       const std::string pr = winrt::to_string(obj.GetNamedString(L"preset", L"iso"));
-      h->Post([pr](Renderer& r) {
-        auto& c = r.Camera();
-        if (pr == "front") { c.yaw = -1.5707963f; c.pitch = 0.f; }
-        else if (pr == "right") { c.yaw = 0.f; c.pitch = 0.f; }
-        else if (pr == "top") { c.yaw = -1.5707963f; c.pitch = 1.5f; }
-        else { c.yaw = -0.8f; c.pitch = 0.5f; }
-      });
+      h->Post([pr](Renderer& r) { ApplyPreset(r, pr); });
     } else if (type == "viewport.frame") {
-      h->Post([](Renderer& r) { r.FrameAll(); });
+      const bool selected = obj.GetNamedBoolean(L"selected", false);  // true: fit the selected object (everything when nothing is selected)
+      h->Post([selected](Renderer& r) { r.Frame(selected ? r.Selected() : 0); });
+    } else if (type == "viewport.focus") {
+      h->FocusView();
+    } else if (type == "viewport.grid") {
+      const bool on = obj.GetNamedBoolean(L"on", true);
+      h->Post([on](Renderer& r) { r.showGrid = on; });
     } else if (type == "viewport.orthographic") {
       const bool on = obj.GetNamedBoolean(L"on", false);
       h->Post([on](Renderer& r) { r.Camera().orthographic = on; });
@@ -859,6 +919,7 @@ void RegisterViewportComponent(rn::IReactPackageBuilder const& packageBuilder) n
       if (!st) return visual;
       auto queue = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
       st->host = std::make_shared<ViewportHost>(compositor, visual, queue);
+      st->host->SetFocusFn([weak = winrt::make_weak(view)] { if (auto v = weak.get()) v.TryFocus(); });
       st->host->Start();
       return visual;
     });

@@ -24,6 +24,7 @@ type Raw = {
   writeReport(json: string): Promise<string>;
   windowGeometry(): Promise<string>;
   viewportProbe(viewportId: string): Promise<string>;
+  launchLegacy(): Promise<string>;
   quit(): void;
 };
 const raw = NativeModules.AnishapeEngine as Raw | undefined;
@@ -37,7 +38,7 @@ export type AdapterInfo = {
 export type ViewportTelemetry = {
   adapter: string; width: number; height: number; fps: number; cpuFrameMs: number; gpuFrameMs: number;
   vramUsedMB: number; vramBudgetMB: number; frames: number; deviceRecreations: number; selected: number; ortho: boolean;
-  objects: number; docRevision: number; gizmo: number; error?: string;
+  objects: number; docRevision: number; gizmo: number; gizmoLocal?: boolean; grid?: boolean; ramMB?: number; error?: string;
 };
 export type ViewportEvent =
   | {type: 'ready'; adapter: string}
@@ -64,6 +65,7 @@ export type V3 = [number, number, number];
 export type DocNode = {
   id: string; name: string; parent: string | null; kind: 'box' | 'cylinder' | 'sphere' | 'frame' | 'mesh' | 'part'; asset?: string; feature?: Feature;
   translation: V3; rotation: [number, number, number, number]; scale: V3; color: V3; roughness: number; metallic: number;
+  visible?: boolean;  // absent = visible
 };
 /** Parametric part (see native/cad/Cad.h): sketch profiles extruded along the plane normal. Lengths in metres. */
 export type Profile =
@@ -86,7 +88,7 @@ export type DocumentEvent =
   | {type: 'selection.changed'; data: {ids: string[]}}
   | {type: 'deleteBlocked'; id: string; dependents: number}
   | {type: 'commandRejected'; code: string; message: string}
-  | {type: 'shortcut'; name: 'save' | 'saveAs'};
+  | {type: 'shortcut'; name: 'save' | 'saveAs' | 'new' | 'open' | 'import'};
 
 let knownRevision = 0;
 export const docState = async (): Promise<DocState> => {
@@ -136,6 +138,8 @@ export const launchArgs = async (): Promise<string> => (raw ? raw.launchArgs() :
 export const writeReport = (json: string) => raw?.writeReport(json);
 export const testMinimizeRestore = async (): Promise<string> => (raw ? raw.testMinimizeRestore() : 'unavailable');
 export const quitApp = () => raw?.quit();
+/** Starts the alpha-1 studio (its own engine) as a separate process. */
+export const launchLegacy = async (): Promise<ProjectResult> => (raw ? JSON.parse(await raw.launchLegacy()) : {ok: false, error: 'native module unavailable'});
 /** --inputtest only: client-area origin on screen + DPI, and the viewport's on-screen anchors (see tools/test-input.ps1). */
 export const windowGeometry = async (): Promise<any> => JSON.parse(await raw!.windowGeometry());
 export const viewportProbe = async (id: string): Promise<any> => JSON.parse(await raw!.viewportProbe(id));

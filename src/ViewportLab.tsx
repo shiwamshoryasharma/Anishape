@@ -2,15 +2,17 @@
 // Launch:  AnishapeStudio.exe --viewport-lab               (interactive)
 //          AnishapeStudio.exe --viewport-lab --selftest     (drives the real commands, writes %TEMP%\anishape-m1-selftest.json, exits)
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {Pressable, ScrollView, Text, TextInput, View} from 'react-native';
+import {Text, View} from 'react-native';
 import AnishapeViewport from './native/AnishapeViewportNativeComponent';
 import {
   AdapterInfo, DocNode, DocState, DocumentEvent, RecoveryItem, ViewportEvent, ViewportTelemetry, autosaveNow, command, docCommand, docState, getAdapters,
   getTelemetry, launchArgs, nativeAvailable, onDocumentEvent, onViewportEvent, projectNew, projectOpen, projectSave, quitApp, recoveryDiscard, recoveryList,
-  recoveryRestore, importMesh, pickMeshFile, pickExportFile, cadAvailable, Feature, tempDir, testMinimizeRestore, viewportProbe, windowGeometry, writeReport,
+  recoveryRestore, launchLegacy, importMesh, pickMeshFile, pickExportFile, cadAvailable, Feature, tempDir, testMinimizeRestore, viewportProbe, windowGeometry, writeReport,
 } from './native/engine';
 import {C} from './theme';
-import {Btn, Chip, NumField, Row, Section} from './ui';
+import Workbench, {defaultLayouts} from './ui/workbench';
+import {focusViewport} from './ui/kit';
+import {Ctx, Job, LogEntry, SNAPS, WsId} from './ui/types';
 
 const ID = 'main';
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
@@ -33,8 +35,15 @@ export default function ViewportLab() {
   const [adapters, setAdapters] = useState<AdapterInfo[]>([]);
   const [t, setT] = useState<ViewportTelemetry | null>(null);
   const [log, setLog] = useState<string[]>([]);
-  const [gizmo, setGizmo] = useState<'none' | 'translate' | 'rotate' | 'scale'>('none');
+  const [gizmo, setGizmo] = useState<'none' | 'translate' | 'rotate' | 'scale'>('translate');  // matches the native default: selecting shows the move gizmo
   const [local, setLocal] = useState(false);
+  const [snap, setSnap] = useState(0);  // index into SNAPS
+  const [ws, setWs] = useState<WsId>('model');
+  const [layouts, setLayouts] = useState(defaultLayouts);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const jobSeq = useRef(0);
+  const docRef = useRef<DocState | null>(null);
   const [recovery, setRecovery] = useState<RecoveryItem[]>([]);
   const [busy, setBusy] = useState('');
   const [cad, setCad] = useState(false);
@@ -44,9 +53,25 @@ export default function ViewportLab() {
   const vpRef = useRef<View>(null);
   const logRef = useRef<string[]>([]);
   logRef.current = log;
-  const push = (s: string) => setLog(l => [s, ...l].slice(0, 7));
+  const push = (s: string) => {
+    setLog(l => [s, ...l].slice(0, 7));  // short list read by the input-test harness
+    const level = /fail|rejected|error|UNSUPPORTED|REVISION_CONFLICT/i.test(s) ? 'error' : /warning/i.test(s) ? 'warn' : 'info';
+    setLogs(l => [{t: Date.now(), text: s, level} as LogEntry, ...l].slice(0, 300));
+  };
+  const startJob = (name: string) => { const id = ++jobSeq.current; setJobs(j => [...j, {id, name, state: 'running', started: Date.now(), ms: 0} as Job].slice(-40)); return id; };
+  const endJob = (id: number, ok: boolean, detail?: string) => setJobs(j => j.map(x => (x.id === id ? {...x, state: ok ? 'done' : 'failed', ms: Date.now() - x.started, detail} : x)));
 
-  const refresh = useCallback(async () => { try { setDoc(await docState()); } catch {} }, []);
+  /** Native dialogs hand focus back to the button that opened them; give it to the viewport so Ctrl+Z, W/E/R, Del keep working. */
+  const refocus = () => { setTimeout(() => focusViewport.fn(), 150); };
+  const refresh = useCallback(async () => { try { const s = await docState(); docRef.current = s; setDoc(s); } catch {} }, []);
+  // keyboard shortcuts change the native tool / space; mirror them so the buttons never disagree with the viewport
+  useEffect(() => {
+    if (!t) { return; }
+    const m = (['none', 'translate', 'rotate', 'scale'] as const)[t.gizmo];
+    if (m) { setGizmo(m); }
+    setLocal(!!t.gizmoLocal);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [t?.gizmo, t?.gizmoLocal]);
 
   useEffect(() => {
     getAdapters().then(setAdapters);
@@ -65,7 +90,12 @@ export default function ViewportLab() {
       if (e.type === 'document.changed' || e.type === 'selection.changed') { refresh(); }
       else if (e.type === 'deleteBlocked') { setConfirm({kind: 'delete', id: e.id, dependents: e.dependents}); }
       else if (e.type === 'commandRejected') { push(`rejected: ${e.code} - ${e.message}`); refresh(); }
-      else if (e.type === 'shortcut') { save(e.name === 'saveAs'); }
+      else if (e.type === 'shortcut') {
+        if (e.name === 'save' || e.name === 'saveAs') { save(e.name === 'saveAs'); }
+        else if (e.name === 'new') { withDiscardCheck('new', doNew); }
+        else if (e.name === 'open') { withDiscardCheck('open', doOpen); }
+        else if (e.name === 'import') { doImport(); }
+      }
     });
     const i = setInterval(() => getTelemetry(ID).then(setT), 500);
     launchArgs().then(a => { if (a.includes('--selftest')) { runSelfTest(); } else if (a.includes('--inputtest')) { runInputTestHost(a.includes('--resume')); } });
@@ -80,12 +110,20 @@ export default function ViewportLab() {
   };
   const save = async (saveAs: boolean) => {
     const r = await projectSave('', saveAs);
+    refocus();
     if (r.ok) { push(`saved ${r.path}`); } else if (!r.cancelled) { push(`save failed: ${r.error}`); }
     refresh();
   };
-  const withDiscardCheck = (next: 'new' | 'open', action: () => Promise<unknown>) => (doc?.dirty ? setConfirm({kind: 'discard', next}) : action().then(refresh));
+  /** Asks before discarding unsaved work. Reads the authoritative state (not a cached copy) so a just-made edit can never be missed. */
+  const withDiscardCheck = async (next: 'new' | 'open', action: () => Promise<unknown>) => {
+    const d = await docState().catch(() => docRef.current);
+    if (d?.dirty) { setConfirm({kind: 'discard', next}); } else { await action(); refresh(); }
+  };
   const doImportPath = async (path: string) => {
-    setBusy(`Importing ${path.split(/[\\/]/).pop()}…`);
+    const name = path.split(/[\\/]/).pop() ?? path;
+    setBusy(`Importing ${name}…`);
+    const job = startJob(`Import ${name}`);
+    let jobOk = false, jobDetail = '';
     try {
       const r = await importMesh(path, {placement: 'beside'});  // never lands inside what is already in the scene
       if (r.ok) {
@@ -93,17 +131,18 @@ export default function ViewportLab() {
         push(`imported ${r.result.format.toUpperCase()}: ${r.result.triangles.toLocaleString()} triangles${w ? `, ${w} warning(s)` : ''}`);
         (r.diagnostics as {message: string}[]).slice(0, 3).forEach(d => push(`warning: ${d.message}`));
         command(ID, {type: 'viewport.frame'});
-      } else { push(`import failed: ${r.error?.message}`); }
-    } finally { setBusy(''); refresh(); }
+        jobOk = true; jobDetail = `${r.result.triangles.toLocaleString()} triangles`;
+      } else { push(`import failed: ${r.error?.message}`); jobDetail = r.error?.message ?? ''; }
+    } finally { endJob(job, jobOk, jobDetail); setBusy(''); refresh(); }
   };
-  const doImport = async () => { const p = await pickMeshFile(); if (p.ok && p.path) { await doImportPath(p.path); } };
+  const doImport = async () => { const p = await pickMeshFile(); refocus(); if (p.ok && p.path) { await doImportPath(p.path); refocus(); } };
   const defaultPlate: Feature = {
     type: 'extrude', depth: 0.01,
     sketch: {plane: 'XY', profiles: [{kind: 'rect', x: 0, y: 0, w: 0.04, h: 0.02}, {kind: 'circle', cx: 0.02, cy: 0.01, r: 0.004, hole: true}]},
   };
   const addPart = async () => {
     const r = await docCommand('geometry.extrude.create', {name: 'Plate', feature: defaultPlate, translation: [doc && doc.nodes.length ? Math.max(...doc.nodes.map(n => n.translation[0])) + 0.6 : 0, 0, 0]});  // beside what is already there
-    if (r.ok) { setRejected([]); command(ID, {type: 'viewport.frame'}); } else { reject(r); }
+    if (r.ok) { setRejected([]); command(ID, {type: 'viewport.frame', selected: true}); } else { reject(r); }
   };
   const reject = (r: {error?: {message: string; details?: any}}) => {
     const diags: {message: string; entity: string}[] = r.error?.details?.diagnostics ?? [];
@@ -120,15 +159,23 @@ export default function ViewportLab() {
   const exportAs = async (kind: 2 | 3) => {
     if (!sel) { return; }
     const p = await pickExportFile(kind, `${sel.name}.${kind === 2 ? 'step' : 'stl'}`);
+    refocus();
     if (!p.ok || !p.path) { return; }
+    const job = startJob(`Export ${p.path.split(/[\\/]/).pop()}`);
     const r = await docCommand(kind === 2 ? 'geometry.exportStep' : 'geometry.exportStl', {id: sel.id, path: p.path, unit: 'mm'});
+    endJob(job, r.ok, r.ok ? undefined : r.error?.message);
     push(r.ok ? `exported ${p.path}` : `export failed: ${r.error?.message}`);
   };
   const doNew = async () => { await projectNew(); refresh(); };
-  const doOpen = async () => { const r = await projectOpen(''); if (!r.ok && !r.cancelled) { push(`open failed: ${r.error}`); } refresh(); };
+  const doOpen = async () => { const r = await projectOpen(''); refocus(); if (!r.ok && !r.cancelled) { push(`open failed: ${r.error}`); } refresh(); };
 
   const sel = doc?.nodes.find(n => n.id === doc.selection[0]) ?? null;
-  const setGizmoMode = (m: typeof gizmo, l = local) => { setGizmo(m); command(ID, {type: 'viewport.gizmo', mode: m, local: l}); };
+  const setGizmoMode = (m: typeof gizmo, l = local, s = snap) => {
+    setGizmo(m);
+    command(ID, {type: 'viewport.gizmo', mode: m, local: l, snapTranslate: SNAPS[s].t, snapAngle: SNAPS[s].a});
+  };
+  const frame = (selected: boolean) => command(ID, {type: 'viewport.frame', selected});
+  const view = (preset: string) => command(ID, {type: 'camera.preset', preset});
 
   // ---------------------------------------------------------------- M1 + M2 self-test (no input injection)
   const nextEvent = (type: string, timeoutMs = 6000) =>
@@ -345,183 +392,45 @@ export default function ViewportLab() {
     quitApp();
   }
 
-  const [panelW, setPanelW] = useState(330);
+  // the self-test narrows the right dock to prove that an RN layout change resizes the native render target
+  const setPanelW = (w: number) => setLayouts(ls => ({...ls, [ws]: {...ls[ws], right: {...ls[ws].right, w}}}));
 
   if (!nativeAvailable) {
-    return <View style={{flex: 1, backgroundColor: C.bg, padding: 24}}><Text style={{color: C.bad}}>AnishapeEngine native module not found.</Text></View>;
+    return <View style={{flex: 1, backgroundColor: '#080B14', padding: 24}}><Text style={{color: '#FF647C'}}>AnishapeEngine native module not found.</Text></View>;
   }
 
-  // ---------------------------------------------------------------- UI
-  const roots = doc?.nodes.filter(n => !n.parent) ?? [];
-  const order: {n: DocNode; depth: number}[] = [];
-  const walk = (n: DocNode, depth: number) => { order.push({n, depth}); doc?.nodes.filter(x => x.parent === n.id).forEach(x => walk(x, depth + 1)); };
-  roots.forEach(r => walk(r, 0));
-  const upd = (patch: object) => sel && cmd('scene.node.transform', {id: sel.id, ...patch});
-  const rpy = sel ? quatToRpyDeg(sel.rotation) : [0, 0, 0];
-  const add = (kind: string) => cmd('scene.node.create', {kind, translation: [0, 0, kind === 'frame' ? 0 : 0.5]});
-
-  return (
-    <View style={{flex: 1, backgroundColor: C.bg}}>
-      <View style={{height: 44, paddingLeft: 16, paddingRight: 150, flexDirection: 'row', alignItems: 'center', gap: 12}}>
-        <Text style={{color: C.text, fontSize: 13, fontWeight: '800', letterSpacing: 4}}>ANISHAPE</Text>
-        <Chip text="M2" color={C.accent2} />
-        <Text style={{color: C.dim, fontSize: 12}}>{doc?.meta.name ?? '...'}{doc?.dirty ? ' *' : ''}{doc?.path ? `  -  ${doc.path}` : ''}</Text>
-        <View style={{flex: 1}} />
-        {busy ? <Text style={{color: C.warn, fontSize: 12}}>{busy}</Text> : null}
-        <Text style={{color: C.faint, fontSize: 11.5}}>rev {doc?.revision ?? 0} · undo {doc?.undoDepth ?? 0} · redo {doc?.redoDepth ?? 0}</Text>
-      </View>
-      <View style={{flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingHorizontal: 12, paddingBottom: 8, alignItems: 'center'}}>
-        <Btn compact label="New" onPress={() => withDiscardCheck('new', doNew)} />
-        <Btn compact label="Open…" onPress={() => withDiscardCheck('open', doOpen)} />
-        <Btn compact label="Save" onPress={() => save(false)} />
-        <Btn compact label="Save as…" onPress={() => save(true)} />
-        <Btn compact label="Import…" onPress={doImport} />
-        {cad ? <Btn compact label="Part" onPress={addPart} /> : null}
-        <Btn compact label="Undo" disabled={!doc || doc.undoDepth === 0} onPress={() => cmd('history.undo')} />
-        <Btn compact label="Redo" disabled={!doc || doc.redoDepth === 0} onPress={() => cmd('history.redo')} />
-        <Btn compact label="Box" onPress={() => add('box')} />
-        <Btn compact label="Cylinder" onPress={() => add('cylinder')} />
-        <Btn compact label="Sphere" onPress={() => add('sphere')} />
-        <Btn compact label="Frame" onPress={() => add('frame')} />
-        <Btn compact label="Delete" tone={C.bad} disabled={!sel} onPress={async () => { if (sel) { const r = await docCommand('scene.node.delete', {id: sel.id}); if (!r.ok && r.error?.code === 'HAS_DEPENDENTS') { setConfirm({kind: 'delete', id: sel.id, dependents: r.error.details.dependentIds.length}); } } }} />
-        <View style={{width: 1, height: 22, backgroundColor: C.line2, marginHorizontal: 4}} />
-        <Btn compact label="Q Select" active={gizmo === 'none'} onPress={() => setGizmoMode('none')} />
-        <Btn compact label="W Move" active={gizmo === 'translate'} onPress={() => setGizmoMode('translate')} />
-        <Btn compact label="E Rotate" active={gizmo === 'rotate'} onPress={() => setGizmoMode('rotate')} />
-        <Btn compact label="R Scale" active={gizmo === 'scale'} onPress={() => setGizmoMode('scale')} />
-        <Btn compact label={local ? 'Local' : 'World'} onPress={() => { setLocal(!local); setGizmoMode(gizmo, !local); }} />
-        <Btn compact label="Frame" onPress={() => command(ID, {type: 'viewport.frame'})} />
-      </View>
-
-      {recovery.length > 0 && (
-        <View style={{marginHorizontal: 12, marginBottom: 6, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: C.warn + '88', backgroundColor: C.warn + '14', flexDirection: 'row', alignItems: 'center', gap: 10}}>
-          <Text style={{color: C.text, fontSize: 12.5, flex: 1}}>Unsaved work was recovered from "{recovery[0].name}". Restore it?</Text>
-          <Btn compact label="Restore" tone={C.good} onPress={async () => { const r = await recoveryRestore(recovery[0].file); if (r.ok) { setRecovery([]); refresh(); } else { push(`recovery failed: ${r.error}`); } }} />
-          <Btn compact label="Discard" tone={C.bad} onPress={async () => { await recoveryDiscard(recovery[0].file); setRecovery(await recoveryList()); }} />
-        </View>
-      )}
-      {confirm && (
-        <View style={{marginHorizontal: 12, marginBottom: 6, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: C.bad + '88', backgroundColor: C.bad + '14', flexDirection: 'row', alignItems: 'center', gap: 10}}>
-          <Text style={{color: C.text, fontSize: 12.5, flex: 1}}>
-            {confirm.kind === 'delete' ? `This node has ${confirm.dependents} dependent node(s). Delete them too?` : 'You have unsaved changes. Discard them?'}
-          </Text>
-          <Btn compact label={confirm.kind === 'delete' ? 'Delete all' : 'Discard'} tone={C.bad} onPress={async () => {
-            const c = confirm;
-            setConfirm(null);
-            if (c.kind === 'delete') { await cmd('scene.node.delete', {id: c.id, cascade: true}); } else { await (c.next === 'new' ? doNew() : doOpen()); }
-            refresh();
-          }} />
-          <Btn compact label="Cancel" onPress={() => setConfirm(null)} />
-        </View>
-      )}
-
-      <View style={{flex: 1, flexDirection: 'row'}}>
-        <View style={{width: 230, backgroundColor: C.panel, borderRightWidth: 1, borderRightColor: C.line}}>
-          <Text style={{color: C.dim, fontSize: 11, fontWeight: '700', letterSpacing: 1.4, padding: 12}}>OUTLINER · {doc?.nodes.length ?? 0}</Text>
-          <ScrollView contentContainerStyle={{paddingHorizontal: 8}}>
-            {order.length === 0 && <Text style={{color: C.faint, fontSize: 12, padding: 8}}>Empty project. Add a shape from the toolbar, open a file, or press New.</Text>}
-            {order.map(({n, depth}) => (
-              <Pressable key={n.id} accessibilityRole="button" accessibilityLabel={`Outliner ${n.name}`} onPress={() => cmd('scene.select', {ids: [n.id]})}
-                style={{height: 30, justifyContent: 'center', paddingLeft: 8 + depth * 14, borderRadius: 7, borderWidth: 1,
-                  backgroundColor: doc?.selection[0] === n.id ? C.accent + '1c' : 'transparent', borderColor: doc?.selection[0] === n.id ? C.accent + '66' : 'transparent'}}>
-                <Text numberOfLines={1} style={{color: doc?.selection[0] === n.id ? C.text : C.dim, fontSize: 12.5}}>{n.kind === 'frame' ? '◇' : n.kind === 'part' ? '⬢' : n.kind === 'mesh' ? '▲' : n.kind === 'sphere' ? '●' : n.kind === 'cylinder' ? '▮' : '■'}  {n.name}</Text>
-              </Pressable>
-            ))}
-          </ScrollView>
-        </View>
-
-        <View ref={vpRef} collapsable={false} style={{flex: 1, margin: 8, borderRadius: 8, overflow: 'hidden'}}>
-          <AnishapeViewport testID={ID} focusable style={{flex: 1}} />
-        </View>
-
-        <ScrollView style={{width: panelW, flexGrow: 0, flexShrink: 0, backgroundColor: C.panel, borderLeftWidth: 1, borderLeftColor: C.line}} contentContainerStyle={{padding: 14, gap: 8}}>
-          {sel ? (<>
-            <Section title="Inspector">
-              <TextInput accessibilityLabel="Node name" key={sel.id + sel.name} defaultValue={sel.name} onEndEditing={e => { const v = e.nativeEvent.text.trim(); if (v && v !== sel.name) { cmd('scene.node.rename', {id: sel.id, name: v}); } }}
-                style={{height: 30, borderRadius: 8, borderWidth: 1, borderColor: C.line, backgroundColor: '#ffffff08', color: C.text, paddingHorizontal: 10, paddingVertical: 0, fontSize: 13}} />
-              <Row><Chip text={sel.kind} color={C.accent} />{sel.parent ? <Chip text="child" color={C.accent2} /> : null}</Row>
-            </Section>
-            {sel.kind === 'part' && sel.feature && (() => {
-              const f = sel.feature as Feature;
-              const mm = (v: number) => Math.round(v * 1e5) / 100;  // metres -> millimetres, 0.01 mm resolution
-              const rect = f.sketch.profiles.find(p => p.kind === 'rect' && !p.hole) as Extract<Feature['sketch']['profiles'][number], {kind: 'rect'}> | undefined;
-              const hole = f.sketch.profiles.find(p => p.kind === 'circle' && p.hole) as Extract<Feature['sketch']['profiles'][number], {kind: 'circle'}> | undefined;
-              return (<>
-                <Section title="Feature tree">
-                  <Text style={{color: C.text, fontSize: 12}}>▸ Sketch · plane {f.sketch.plane}</Text>
-                  {f.sketch.profiles.map((p, i) => (
-                    <Text key={i} style={{color: C.dim, fontSize: 11.5, paddingLeft: 14}}>
-                      {p.kind === 'rect' ? `▭ Rectangle ${mm(p.w)} × ${mm(p.h)} mm` : p.kind === 'circle' ? `○ Circle Ø${mm(p.r * 2)} mm` : `⬡ Polygon, ${p.points.length} points`}{p.hole ? '  (hole)' : ''}
-                    </Text>
-                  ))}
-                  <Text style={{color: C.text, fontSize: 12}}>▸ Extrude · {mm(f.depth)} mm{f.symmetric ? ' (symmetric)' : ''}</Text>
-                </Section>
-                <Section title="Dimensions (mm)">
-                  {rect ? <Row>
-                    <NumField group="Width" label="W" value={mm(rect.w)} onCommit={v => editFeature(g => { (g.sketch.profiles.find(p => p.kind === 'rect' && !p.hole) as any).w = v / 1000; })} />
-                    <NumField group="Height" label="H" value={mm(rect.h)} onCommit={v => editFeature(g => { (g.sketch.profiles.find(p => p.kind === 'rect' && !p.hole) as any).h = v / 1000; })} />
-                  </Row> : null}
-                  <Row>
-                    <NumField group="Depth" label="D" value={mm(f.depth)} onCommit={v => editFeature(g => { g.depth = v / 1000; })} />
-                    {hole ? <NumField group="Hole diameter" label="Ø" value={mm(hole.r * 2)} onCommit={v => editFeature(g => { (g.sketch.profiles.find(p => p.kind === 'circle' && p.hole) as any).r = v / 2000; })} /> : null}
-                  </Row>
-                  {rejected.length > 0 && (
-                    <View accessible accessibilityLabel="Rejected edit" accessibilityRole="alert" style={{padding: 8, borderRadius: 8, borderWidth: 1, borderColor: C.bad + '88', backgroundColor: C.bad + '14', gap: 2}}>
-                      <Text style={{color: C.bad, fontSize: 11.5, fontWeight: '700'}}>Edit rejected - the part is unchanged</Text>
-                      {rejected.map((m, i) => <Text key={i} style={{color: C.text, fontSize: 11.5}}>{m}</Text>)}
-                    </View>
-                  )}
-                  <Row>
-                    <Btn compact label="Export STEP…" onPress={() => exportAs(2)} />
-                    <Btn compact label="Export STL…" onPress={() => exportAs(3)} />
-                  </Row>
-                </Section>
-              </>);
-            })()}
-            {(sel.kind === 'mesh' || sel.kind === 'part') && (() => {
-              const a = doc?.assets?.find(x => x.id === sel.asset);
-              return a ? (
-                <Section title="Mesh">
-                  <Text style={{color: C.text, fontSize: 12}}>{a.file || a.name} · {a.format.toUpperCase()}</Text>
-                  <Text style={{color: C.dim, fontSize: 11.5}}>{a.triangles.toLocaleString()} triangles · {a.vertices.toLocaleString()} vertices · {a.materials} material(s)</Text>
-                  <Text style={{color: C.dim, fontSize: 11.5}}>size {(a.boundsMax[0] - a.boundsMin[0]).toFixed(3)} × {(a.boundsMax[1] - a.boundsMin[1]).toFixed(3)} × {(a.boundsMax[2] - a.boundsMin[2]).toFixed(3)} m</Text>
-                </Section>
-              ) : null;
-            })()}
-            <Section title="Position (m)">
-              <Row>{['X', 'Y', 'Z'].map((ax, i) => (
-                <NumField key={ax} group="Position" label={ax} color={[C.x, C.y, C.z][i]} value={sel.translation[i]} onCommit={v => { const tr = [...sel.translation]; tr[i] = v; upd({translation: tr}); }} />))}</Row>
-            </Section>
-            <Section title="Rotation (deg, roll/pitch/yaw)">
-              <Row>{['X', 'Y', 'Z'].map((ax, i) => (
-                <NumField key={ax} group="Rotation" label={ax} color={[C.x, C.y, C.z][i]} value={rpy[i]} onCommit={v => { const r = [...rpy]; r[i] = v; upd({rpy: r.map(deg2rad)}); }} />))}</Row>
-            </Section>
-            <Section title="Size / scale">
-              <Row>{['X', 'Y', 'Z'].map((ax, i) => (
-                <NumField key={ax} group="Scale" label={ax} color={[C.x, C.y, C.z][i]} value={sel.scale[i]} onCommit={v => { const s = [...sel.scale]; s[i] = Math.max(0.001, v); upd({scale: s}); }} />))}</Row>
-            </Section>
-            <Section title="Material">
-              <Row gap={6}>{swatches.map((s, i) => (
-                <Pressable key={i} onPress={() => cmd('scene.node.material', {id: sel.id, color: s})}
-                  style={{width: 24, height: 24, borderRadius: 7, backgroundColor: hex(s), borderWidth: 2, borderColor: hex(sel.color) === hex(s) ? '#fff' : 'transparent'}} />))}</Row>
-            </Section>
-          </>) : (
-            <Text style={{color: C.faint, fontSize: 12.5, lineHeight: 19}}>Select a node in the outliner or click it in the viewport.{'\n\n'}W/E/R move, rotate, scale · Q select · X world/local · Ctrl+Z / Ctrl+Y undo, redo · Del delete · Ctrl+S save · F frame · Esc cancels a drag.</Text>
-          )}
-          <Section title="Native telemetry">
-            {t ? (<>
-              <Text style={{color: C.text, fontSize: 12}}>{t.adapter}</Text>
-              <Text style={{color: C.dim, fontSize: 11.5}}>{t.width}×{t.height} · {t.fps.toFixed(0)} fps (on demand) · CPU {t.cpuFrameMs.toFixed(2)} ms · GPU {t.gpuFrameMs.toFixed(3)} ms</Text>
-              <Text style={{color: C.dim, fontSize: 11.5}}>VRAM {t.vramUsedMB}/{t.vramBudgetMB} MB · objects {t.objects} · frames {t.frames}</Text>
-              <Text style={{color: C.dim, fontSize: 11.5}}>device recreations {t.deviceRecreations}</Text>
-            </>) : <Text style={{color: C.faint, fontSize: 12}}>waiting for the native viewport…</Text>}
-            {adapters.map(x => <Text key={x.luid} style={{color: x.selected ? C.good : C.faint, fontSize: 11}}>{x.selected ? '● ' : '○ '}{x.name}{x.software ? ' (software, unused)' : ''}</Text>)}
-          </Section>
-          <Section title="Messages">
-            {log.map((l, i) => <Text key={i} style={{color: C.faint, fontSize: 11.5}}>{l}</Text>)}
-          </Section>
-        </ScrollView>
-      </View>
-    </View>
-  );
+  // ---------------------------------------------------------------- UI: the workbench shell renders this context and dispatches back through `a`
+  const deleteSel = async () => {
+    if (!sel) { return; }
+    const r = await docCommand('scene.node.delete', {id: sel.id});
+    if (!r.ok && r.error?.code === 'HAS_DEPENDENTS') { setConfirm({kind: 'delete', id: sel.id, dependents: r.error.details.dependentIds.length}); }
+  };
+  const addPrim = (kind: string) => {  // new shapes land beside what is there instead of inside it
+    const x = doc && doc.nodes.length ? Math.max(...doc.nodes.map(n => n.translation[0])) + 0.8 : 0;
+    cmd('scene.node.create', {kind, translation: [x, 0, kind === 'frame' ? 0 : 0.5]});
+  };
+  focusViewport.fn = () => { command(ID, {type: 'viewport.focus'}); };
+  const ctx: Ctx = {
+    ID, doc, sel, t, adapters, logs, jobs, busy, cad, gizmo, local, snap, recovery, confirm, rejected, ws, setWs, layouts, setLayouts, vpRef,
+    a: {
+      newProject: () => withDiscardCheck('new', doNew), openProject: () => withDiscardCheck('open', doOpen), save, importDialog: doImport, exportAs, addPrim, addPart,
+      duplicate: () => { if (sel) { cmd('scene.node.duplicate', {id: sel.id}); } }, remove: deleteSel, deselect: () => { cmd('scene.select', {ids: []}); },
+      undo: () => { cmd('history.undo'); }, redo: () => { cmd('history.redo'); }, select: id => { cmd('scene.select', {ids: [id]}); },
+      toggleVisible: n => { cmd('scene.node.visibility', {id: n.id, visible: n.visible === false}); }, rename: (id, name) => { cmd('scene.node.rename', {id, name}); },
+      transform: patch => { if (sel) { cmd('scene.node.transform', {id: sel.id, ...patch}); } }, material: patch => { if (sel) { cmd('scene.node.material', {id: sel.id, ...patch}); } },
+      editFeature, setTool: m => setGizmoMode(m), setLocal: l => { setLocal(l); setGizmoMode(gizmo, l); }, setSnap: i => { setSnap(i); setGizmoMode(gizmo, local, i); },
+      frame, view, ortho: on => command(ID, {type: 'viewport.orthographic', on}), grid: on => command(ID, {type: 'viewport.grid', on}),
+      restore: async () => { const r = await recoveryRestore(recovery[0].file); if (r.ok) { setRecovery([]); refresh(); } else { push(`recovery failed: ${r.error}`); } },
+      discardRecovery: async () => { await recoveryDiscard(recovery[0].file); setRecovery(await recoveryList()); },
+      confirmYes: async () => {
+        const c = confirm;
+        setConfirm(null);
+        if (!c) { return; }
+        if (c.kind === 'delete') { await cmd('scene.node.delete', {id: c.id, cascade: true}); } else { await (c.next === 'new' ? doNew() : doOpen()); }
+        refresh();
+      },
+      confirmNo: () => setConfirm(null), legacy: () => { launchLegacy().then(r => { if (!r.ok) { push(`could not start the legacy studio: ${r.error}`); } }); },
+    },
+  };
+  return <Workbench c={ctx} />;
 }

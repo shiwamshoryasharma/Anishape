@@ -45,6 +45,7 @@ struct Node {
   Vec3 color{0.62, 0.70, 0.86};  // for meshes: a tint multiplied with the authored material colours
   std::string asset;   // Kind::Mesh / Kind::Part: id of a MeshAsset in Document::assets
   std::string feature; // Kind::Part: canonical JSON of the parametric feature (sketch + extrude); `asset` is its tessellation
+  bool visible = true; // hidden nodes (and everything below them) are not drawn or picked; persisted only when false
   double roughness = 0.45;
   double metallic = 0.1;
   bool operator==(const Node&) const = default;

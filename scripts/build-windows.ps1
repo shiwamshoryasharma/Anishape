@@ -51,6 +51,7 @@ foreach ($port in 'opencascade', 'freetype', 'libpng', 'zlib', 'bzip2', 'brotli'
 }
 # the new native workbench (M0-M3) is started with a flag; the plain exe is still the legacy prototype UI
 Set-Content -Path (Join-Path $out 'Anishape-Workbench.cmd') -Value '@echo off' , 'start "" "%~dp0AnishapeStudio.exe" --viewport-lab' -Encoding ASCII
+Set-Content -Path (Join-Path $out 'Anishape-Legacy.cmd') -Value '@echo off' , 'start "" "%~dp0AnishapeStudio.exe" --legacy' -Encoding ASCII  # the alpha-1 URDF studio (separate engine)
 Remove-Item "$out/sourcemaps" -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$out/engine" | Out-Null
 Copy-Item engine/target/release/anishape-engine.exe "$out/engine/"

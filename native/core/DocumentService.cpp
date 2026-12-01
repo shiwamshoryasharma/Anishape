@@ -179,7 +179,8 @@ bool ParseImportOptions(const Json& p, io::ImportOptions* opt, std::string* err)
 }
 bool IsMutating(const std::string& t) {
   return t == "scene.node.create" || t == "scene.node.transform" || t == "scene.node.rename" || t == "scene.node.material" || t == "scene.node.reparent" ||
-         t == "scene.node.delete" || t == "project.rename" || t == "scene.import" || t == "geometry.extrude.create" || t == "geometry.feature.update";
+         t == "scene.node.delete" || t == "project.rename" || t == "scene.import" || t == "geometry.extrude.create" || t == "geometry.feature.update" ||
+         t == "scene.node.duplicate" || t == "scene.node.visibility";
 }
 
 }  // namespace
@@ -575,7 +576,7 @@ bool DocumentService::Dispatch(const Request& r, Ctx& c, Response&) {
     selection_ = {n.id};
     return true;
   }
-  if (t == "scene.node.transform" || t == "scene.node.rename" || t == "scene.node.material") {
+  if (t == "scene.node.transform" || t == "scene.node.rename" || t == "scene.node.material" || t == "scene.node.visibility") {
     Node* n = nullptr;
     if (!needNode(p["id"].AsString(), &n)) return false;
     const Node old = *n;
@@ -595,6 +596,10 @@ bool DocumentService::Dispatch(const Request& r, Ctx& c, Response&) {
       if (name.empty() || name.size() > 128) return err("VALIDATION_ERROR", "name must be 1-128 characters");
       n->name = name;
       c.label = "Rename " + old.name;
+    } else if (t == "scene.node.visibility") {
+      if (!p["visible"].IsBool()) return err("VALIDATION_ERROR", "visible (true/false) is required");
+      n->visible = p["visible"].AsBool();
+      c.label = (n->visible ? "Show " : "Hide ") + n->name;
     } else {
       if (p.Has("color") && !ReadV3(p["color"], &n->color)) return err("VALIDATION_ERROR", "color must be 3 numbers in 0..1");
       if (p.Has("roughness")) n->roughness = p["roughness"].AsNumber(-1);
@@ -657,6 +662,43 @@ bool DocumentService::Dispatch(const Request& r, Ctx& c, Response&) {
     }
     selection_.erase(std::remove_if(selection_.begin(), selection_.end(), [&](const std::string& s) { return std::find(sub.begin(), sub.end(), s) != sub.end(); }), selection_.end());
     c.mutated = true;
+    return true;
+  }
+  if (t == "scene.node.duplicate") {  // copies the node and everything below it; meshes share their (immutable) asset
+    Node* src = nullptr;
+    if (!needNode(p["id"].AsString(), &src)) return false;
+    Vec3 offset{0.25, 0.25, 0};
+    if (p.Has("offset") && !ReadV3(p["offset"], &offset)) return err("VALIDATION_ERROR", "offset must be 3 finite numbers");
+    const auto sub = doc_.SubtreeOf(src->id);  // parents come before their children
+    std::map<std::string, std::string> fresh;
+    std::vector<Node> copies;
+    for (const auto& oldId : sub) {
+      Node n = *doc_.Find(oldId);
+      fresh[oldId] = n.id = NewUuid();
+      if (oldId == src->id) {
+        n.translation = {n.translation.x + offset.x, n.translation.y + offset.y, n.translation.z + offset.z};
+      } else {
+        n.parent = fresh[n.parent];
+      }
+      copies.push_back(std::move(n));
+    }
+    c.label = "Duplicate " + src->name;
+    for (auto& n : copies) {  // unique names, assigned one at a time so siblings in the copy do not clash with each other
+      std::string base = n.name;
+      n.name = doc_.UniqueName(base);
+      Edit e;
+      e.id = n.id;
+      e.after = n;
+      e.indexAfter = (int)doc_.nodes.size();
+      doc_.nodes.push_back(n);
+      c.edits.push_back(std::move(e));
+      c.changed.push_back(n.id);
+    }
+    std::string verr;
+    if (!doc_.Validate(&verr)) return err("VALIDATION_ERROR", verr);
+    c.result = Json::MakeObject().Set("id", copies.front().id).Set("name", copies.front().name);
+    c.mutated = true;
+    selection_ = {copies.front().id};
     return true;
   }
   return err("UNSUPPORTED", "unknown command type '" + t + "'");

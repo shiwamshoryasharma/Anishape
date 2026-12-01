@@ -180,6 +180,7 @@ Json Document::ToJson() const {
     o.Set("id", n.id).Set("name", n.name).Set("parent", n.parent.empty() ? Json() : Json(n.parent)).Set("kind", KindName(n.kind));
     o.Set("translation", V3(n.translation)).Set("rotation", Json(Json::Array{n.rotation.x, n.rotation.y, n.rotation.z, n.rotation.w})).Set("scale", V3(n.scale));
     o.Set("color", V3(n.color)).Set("roughness", n.roughness).Set("metallic", n.metallic);
+    if (!n.visible) o.Set("visible", false);
     if (n.kind == Kind::Mesh || n.kind == Kind::Part) o.Set("asset", n.asset);
     if (n.kind == Kind::Part) { std::string e; o.Set("feature", Json::Parse(n.feature, &e)); }
     arr.Push(std::move(o));
@@ -223,6 +224,7 @@ bool Document::FromJson(const Json& j, Document* out, std::string* err, const st
     if (!e["roughness"].IsNumber() || !e["metallic"].IsNumber()) return fail("bad material numbers in " + n.name);
     n.roughness = e["roughness"].AsNumber();
     n.metallic = e["metallic"].AsNumber();
+    if (e.Has("visible")) { if (!e["visible"].IsBool()) return fail("bad visible flag in " + n.name); n.visible = e["visible"].AsBool(); }
     if (n.kind == Kind::Mesh || n.kind == Kind::Part) n.asset = e["asset"].AsString();
     if (n.kind == Kind::Part) n.feature = e["feature"].Dump();
     d.nodes.push_back(std::move(n));

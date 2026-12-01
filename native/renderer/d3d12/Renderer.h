@@ -133,6 +133,8 @@ class Renderer {
   void Pan(float dxPixels, float dyPixels);
   void Zoom(float ticks);
   void FrameAll();
+  void Frame(uint32_t onlyId);  // fits one object (0 = everything); an unknown id frames everything
+  bool showGrid = true;
   /// CPU ray cast against scene boxes. Pixel coordinates inside the current viewport. Returns object id or 0.
   uint32_t Pick(float px, float py) const;
 
@@ -241,7 +243,7 @@ class Renderer {
     DirectX::XMFLOAT4 rot0{0, 0, 0, 1};
     float t0 = 0, lastAngle = 0;
   } gizmo_;
-  GizmoMode gizmoMode_ = GizmoMode::None;
+  GizmoMode gizmoMode_ = GizmoMode::Translate;  // selecting an object shows the move gizmo straight away; Q switches to select-only
   bool gizmoLocal_ = false;
   static constexpr uint32_t kDynVerts = 4096;
   ComPtr<ID3D12Resource> vbCyl_, ibCyl_, vbSph_, ibSph_, vbAxes_, dyn_[kFrames];

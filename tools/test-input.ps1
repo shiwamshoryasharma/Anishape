@@ -101,15 +101,19 @@ function Check($name, $pass, $detail = '') { if (-not $pass) { Shot $name }; [vo
 function State { for ($i = 0; $i -lt 20; $i++) { try { $s = Get-Content $report -Raw | ConvertFrom-Json; if ($s.inputtest -and $s.doc -and $s.probe) { return $s } } catch {}; Start-Sleep -Milliseconds 120 }; throw 'no state from app' }
 # Always returns the latest state; $script:ok says whether the predicate was met (so a failed step never cascades into bogus clicks).
 function WaitState([scriptblock]$pred, [int]$ms = 4000) { $sw = [Diagnostics.Stopwatch]::StartNew(); $script:ok = $false; $last = $null; do { Start-Sleep -Milliseconds 250; try { $last = State; if (& $pred $last) { $script:ok = $true; return $last } } catch {} } while ($sw.ElapsedMilliseconds -lt $ms); return $last }
+# The app reframes the camera right after an import / part creation; read positions only once the camera has stopped moving.
+function Settle { $last = -1; $stable = 0; for ($i = 0; $i -lt 24 -and $stable -lt 2; $i++) { Start-Sleep -Milliseconds 300; $c = (State).probe.camera; $v = '{0:N4}|{1:N4}|{2:N4}' -f $c.distance, $c.tx, $c.ty; if ($v -eq $last) { $stable++ } else { $stable = 0 }; $last = $v }; State }
 function Node($s, $name) { $s.doc.nodes | Where-Object { $_.name -eq $name } | Select-Object -First 1 }
 function Scr($s, $px, $py) { $k = $s.geo.dpi / 96.0; @([int][Math]::Round($s.geo.clientX + $s.rect.x * $k + $px), [int][Math]::Round($s.geo.clientY + $s.rect.y * $k + $py)) }
 function Obj($s, $name) { $n = Node $s $name; $o = $s.probe.objects | Where-Object { $_.id -eq $n.id } | Select-Object -First 1; Scr $s $o.px $o.py }
 function Uia($name, $type = $null) {
   $root = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]$script:hwnd)
   $c = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty, $name)
+  if ($type -eq 'Button') { $c = New-Object Windows.Automation.AndCondition($c, (New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button))) }  # a badge or label can share a button's name
   $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $c)
 }
-function UiaClick($name) { $e = Uia $name; if (-not $e) { return $false }; $r = $e.Current.BoundingRectangle; if ($r.Width -le 0) { return $false }; [Inp]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); $true }
+function UiaClickAny($name) { $e = Uia $name; if (-not $e) { return $false }; $r = $e.Current.BoundingRectangle; if ($r.Width -le 0) { return $false }; [Inp]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); $true }
+function UiaClick($name) { $e = Uia $name 'Button'; if (-not $e) { return $false }; $r = $e.Current.BoundingRectangle; if ($r.Width -le 0) { return $false }; [Inp]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); $true }
 function Launch([string]$extra) {
   Get-Process AnishapeStudio -ErrorAction SilentlyContinue | Stop-Process -Force
   if ($extra -notmatch 'resume') { Get-ChildItem $env:ANISHAPE_RECOVERY_DIR -Filter '*.autosave.anishape' -ErrorAction SilentlyContinue | Remove-Item -Force }  # leftovers of earlier test runs
@@ -137,7 +141,8 @@ try {
   $p = Obj $s 'B'; [Inp]::Click($p[0], $p[1])
   $s = WaitState { param($s) $s.doc.selection.Count -eq 1 }
   Check 'real left click on object B selects B in the document' ($script:ok -and $s.doc.selection[0] -eq $B.id) "selection=$($s.doc.selection -join ',')"
-  $corner = Scr $s 14 14; [Inp]::Click($corner[0], $corner[1])
+  Check 'a plain click shows the move gizmo on the selection (no tool key needed)' ($s.probe.gizmoMode -eq 1 -and $s.probe.gizmoActive -eq $false -and @($s.probe.handles | Where-Object { $_.ok }).Count -eq 3) ("mode=$($s.probe.gizmoMode) handles=$(@($s.probe.handles | Where-Object { $_.ok }).Count)")
+  $corner = Scr $s ($s.tel.width - 14) 14; [Inp]::Click($corner[0], $corner[1])
   $s = WaitState { param($s) $s.doc.selection.Count -eq 0 }
   Check 'real click on empty space clears the selection' ($script:ok)
 
@@ -163,7 +168,7 @@ try {
   $s = WaitState { param($s) $s.probe.camera.distance -gt $dNear + 0.3 }
   $dFar = $s.probe.camera.distance; $tPre = @($s.probe.camera.tx, $s.probe.camera.ty, $s.probe.camera.tz)
   [Inp]::Tap(0x46)  # F
-  $s = WaitState { param($s) $s.probe.camera.distance -lt $dFar - 0.05 }
+  $s = WaitState { param($s) [Math]::Abs($s.probe.camera.distance - $dFrame) -lt 0.1 }  # back to the framed distance (the zoom-out may land on either side of it)
   $tNow = @($s.probe.camera.tx, $s.probe.camera.ty, $s.probe.camera.tz)
   $errT = [Math]::Sqrt([Math]::Pow($tNow[0] - $tFrame[0], 2) + [Math]::Pow($tNow[1] - $tFrame[1], 2) + [Math]::Pow($tNow[2] - $tFrame[2], 2))
   $preT = [Math]::Sqrt([Math]::Pow($tPre[0] - $tFrame[0], 2) + [Math]::Pow($tPre[1] - $tFrame[1], 2) + [Math]::Pow($tPre[2] - $tFrame[2], 2))
@@ -173,6 +178,8 @@ try {
   $p = Obj $s 'A'; [Inp]::Click($p[0], $p[1])
   $s = WaitState { param($s) $s.doc.selection.Count -eq 1 -and $s.doc.selection[0] -eq $A.id }
   Check 'click selects A (for gizmo tests)' ($script:ok)
+  [Inp]::Tap(0x51)  # Q (select-only), so the W check below really switches
+  $s = WaitState { param($s) $s.probe.gizmoMode -eq 0 }
   [Inp]::Tap(0x57)  # W
   $s = WaitState { param($s) $s.probe.gizmoMode -eq 1 }
   Check 'key W switches to the translate gizmo' ($script:ok) ("mode=$($s.probe.gizmoMode)")
@@ -201,6 +208,7 @@ try {
   Check 'real Ctrl+Y redoes it' ($dragOk -and $script:ok -and (Node $s 'A').translation[0] -eq $A1.translation[0])
 
   # Esc cancels a drag in progress (no commit)
+  Start-Sleep -Milliseconds 700  # the renderer applies the redone transform on its next frame; the probe must not read the old position
   $s = State; $u1 = $s.doc.undoDepth; $tx = (Node $s 'A').translation[0]
   $h = $s.probe.handles[0]; $o = $s.probe.objects | Where-Object { $_.id -eq $A.id } | Select-Object -First 1
   $dx = $h.px - $o.px; $dy = $h.py - $o.py; $len = [Math]::Sqrt($dx * $dx + $dy * $dy)
@@ -267,6 +275,7 @@ try {
     $mesh = $s.doc.nodes | Where-Object { $_.kind -eq 'mesh' } | Select-Object -First 1
     Check 'importing an STL through the dialog adds one mesh node, as ONE undo step, and the renderer shows it' ($script:ok -and $null -ne $mesh -and $s.doc.undoDepth -eq $u0 + 1 -and $s.doc.assets.Count -ge 1) ("nodes $n0 -> $($s.doc.nodes.Count), objects $($s.tel.objects), assets $($s.doc.assets.Count), undo $u0 -> $($s.doc.undoDepth)")
     $meshName = $mesh.name
+    $s = Settle
     $p = Obj $s $meshName; [Inp]::Click($p[0], $p[1])
     $s = WaitState { param($s) $s.doc.selection.Count -eq 1 -and $s.doc.selection[0] -eq $mesh.id }
     Check 'a real click on the imported mesh picks it (triangle-exact ray test)' ($script:ok) "selection=$($s.doc.selection -join ',')"
@@ -302,7 +311,7 @@ try {
     $s = WaitState { param($s) $s.doc.nodes.Count -gt $n1 -and $s.tel.objects -eq $s.doc.nodes.Count } 20000
     $daeNodes = @($s.doc.nodes | Where-Object { $_.kind -eq 'mesh' }).Count
     Check 'a real DAE (LIDAR.dae) imports through the dialog and renders' ($script:ok -and $s.doc.nodes.Count -gt $n1) ("nodes $n1 -> $($s.doc.nodes.Count), objects $($s.tel.objects), mesh nodes $daeNodes")
-    $c0 = Scr $s 14 14; [Inp]::Click($c0[0], $c0[1])  # give the viewport keyboard focus back after the dialog
+    $c0 = Scr $s ($s.tel.width - 14) 14; [Inp]::Click($c0[0], $c0[1])  # give the viewport keyboard focus back after the dialog
     [Inp]::Chord(0x11, 0x5A)
     $s = WaitState { param($s) $s.doc.nodes.Count -eq $n1 }
     Check 'one undo removes the whole imported DAE' ($script:ok)
@@ -317,6 +326,7 @@ try {
   $part = $s.doc.nodes | Where-Object { $_.kind -eq 'part' } | Select-Object -First 1
   Check 'clicking Part creates a parametric plate (feature stored, mesh rendered)' ($okb -and $script:ok -and $null -ne $part -and $part.feature.depth -eq 0.01) ("nodes $n2 -> $($s.doc.nodes.Count), objects $($s.tel.objects)")
   if ($part) {
+    $s = Settle
     $p = Obj $s $part.name; [Inp]::Click($p[0], $p[1])
     $s = WaitState { param($s) $s.doc.selection.Count -eq 1 -and $s.doc.selection[0] -eq $part.id }
     Check 'a real click on the part picks it' ($script:ok)
@@ -337,7 +347,7 @@ try {
       $rej = WaitState { param($s) $null -ne (Uia 'Rejected edit') } 5000
       $s = State; $n = Node $s $part.name
       Check 'an invalid width (-5 mm) is rejected with a message and the part is unchanged' ($script:ok -and $n.asset -eq $assetAfter -and $s.doc.undoDepth -eq $uAfter) "asset unchanged=$($n.asset -eq $assetAfter)"
-      $c0 = Scr $s 14 14; [Inp]::Click($c0[0], $c0[1])
+      $c0 = Scr $s ($s.tel.width - 14) 14; [Inp]::Click($c0[0], $c0[1])
       [Inp]::Chord(0x11, 0x5A)
       $s = WaitState { param($s) $n = $s.doc.nodes | Where-Object { $_.id -eq $part.id }; $n.asset -eq $asset0 }
       Check 'Ctrl+Z restores the 10 mm part exactly' ($script:ok -and (Node $s $part.name).feature.depth -eq 0.01)
@@ -384,6 +394,18 @@ try {
   $okb = UiaClick 'Outliner B'
   $s = WaitState { param($s) $s.doc.selection.Count -eq 1 -and $s.doc.selection[0] -eq $B.id }
   Check 'real click on an outliner row selects the node' ($okb -and $script:ok)
+  # ---- workspaces: switching keeps the document, selection and camera; gated commands do nothing
+  $s = State; $wsNodes = $s.doc.nodes.Count; $wsSel = ($s.doc.selection -join ','); $wsDist = [double]$s.probe.camera.distance; $wsRev = $s.doc.revision; $wsBad = @()
+  foreach ($w in 'Home', 'Assembly', 'Simulate', 'Script', 'Files', 'Materials', 'Mesh', 'Model') {
+    $okw = UiaClickAny ($w + ' workspace'); Start-Sleep -Milliseconds 450
+    $s2 = State
+    if (-not $okw -or $s2.doc.nodes.Count -ne $wsNodes -or ($s2.doc.selection -join ',') -ne $wsSel -or [Math]::Abs([double]$s2.probe.camera.distance - $wsDist) -gt 1e-3 -or $s2.doc.revision -ne $wsRev) { $wsBad += $w }
+  }
+  Check 'switching through all 8 workspaces keeps the document, selection and camera (renderer never recreated)' ($wsBad.Count -eq 0 -and $s2.tel.deviceRecreations -eq 0) ("changed in: $($wsBad -join ',')")
+  [void](UiaClickAny 'Simulate workspace'); Start-Sleep -Milliseconds 400
+  $okRun = UiaClick 'Run'; Start-Sleep -Milliseconds 500; $s2 = State
+  Check 'a capability-gated command (Simulate > Run) is disabled and does nothing' ($s2.doc.revision -eq $wsRev -and $s2.doc.nodes.Count -eq $wsNodes)
+  [void](UiaClickAny 'Model workspace'); Start-Sleep -Milliseconds 400
   $fld = Uia 'Position X'
   if ($fld) {
     $r = $fld.Current.BoundingRectangle; [Inp]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
@@ -416,11 +438,13 @@ try {
     Check 'saving through the dialog writes the file and clears the dirty flag' ($script:ok -and (Test-Path $file)) ("path=$($s.doc.path)")
   }
   $savedNodes = ($s.doc.nodes | ConvertTo-Json -Compress -Depth 6)
-  $okb = UiaClick 'Box'
-  $s = WaitState { param($s) $s.doc.dirty }
+  $okBox = UiaClick 'Box'
+  $s = WaitState { param($s) $s.doc.dirty } 2500
+  if (-not $s.doc.dirty) { $okBox = UiaClick 'Box'; $s = WaitState { param($s) $s.doc.dirty } }  # first click after a native dialog can be lost while the window re-activates
+  $dirtyBefore = $s.doc.dirty; $nodesBefore = $s.doc.nodes.Count
   $okb = UiaClick 'New'
   $disc = WaitState { param($s) $null -ne (Uia 'Discard') } 3000
-  Check 'New with unsaved changes asks before discarding' ($script:ok)
+  Check 'New with unsaved changes asks before discarding' ($script:ok) ("boxClick=$okBox dirty=$dirtyBefore nodes=$nodesBefore newClick=$okb")
   [void](UiaClick 'Discard')
   $s = WaitState { param($s) $s.doc.nodes.Count -eq 0 }
   Check 'confirming Discard creates an empty project' ($script:ok)
@@ -466,7 +490,7 @@ try {
       if ($dlg -ne [IntPtr]::Zero) { [Inp]::FocusDialog($dlg); [Inp]::TypeText($body); [Inp]::Tap(0x0D) }
       $s = WaitState { param($s) $s.doc.nodes.Count -ge 1 -and $s.tel.objects -eq $s.doc.nodes.Count } 60000
       Check 'a real 317k-triangle robot body (AMR body.dae) imports and renders' ($script:ok) ("nodes=$($s.doc.nodes.Count); frame ms cpu=$($s.tel.cpuFrameMs) gpu=$($s.tel.gpuFrameMs); VRAM MB=$($s.tel.vramUsedMB)")
-      $c0 = Scr $s 14 14; [Inp]::Click($c0[0], $c0[1]); Start-Sleep -Milliseconds 300
+      $c0 = Scr $s ($s.tel.width - 14) 14; [Inp]::Click($c0[0], $c0[1]); Start-Sleep -Milliseconds 300
       [Inp]::Tap(0x46); Start-Sleep -Milliseconds 1500
       try { $b = New-Object Drawing.Bitmap ([Inp]::ScreenW()), ([Inp]::ScreenH()); $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $b.Save($EvidencePng); $g.Dispose(); $b.Dispose() } catch {}
     }

@@ -675,7 +675,7 @@ void Renderer::Record(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE
   D3D12_VERTEX_BUFFER_VIEW vbv{vbGrid_->GetGPUVirtualAddress(), gridVerts_ * (UINT)sizeof(LineV), sizeof(LineV)};
   cl->IASetVertexBuffers(0, 1, &vbv);
   push(XMMatrixIdentity(), {1, 1, 1, 1}, 0);
-  cl->DrawInstanced(gridVerts_, 1, 0, 0);
+  if (showGrid) cl->DrawInstanced(gridVerts_, 1, 0, 0);
 
   // solids (box / cylinder / sphere share one pipeline; "frame" is drawn as axes below)
   cl->SetPipelineState(psoMesh_.Get());
@@ -935,10 +935,14 @@ void Renderer::Pan(float dx, float dy) {
 
 void Renderer::Zoom(float ticks) { cam_.distance = std::clamp(cam_.distance * (1.f - ticks * 0.1f), 0.05f, 2000.f); }
 
-void Renderer::FrameAll() {
+void Renderer::FrameAll() { Frame(0); }
+
+void Renderer::Frame(uint32_t onlyId) {
   if (objects_.empty()) return;
+  if (onlyId && std::none_of(objects_.begin(), objects_.end(), [&](const SceneObject& o) { return o.id == onlyId; })) onlyId = 0;
   XMFLOAT3 mn{1e9f, 1e9f, 1e9f}, mx{-1e9f, -1e9f, -1e9f};
   for (auto& o : objects_) {
+    if (onlyId && o.id != onlyId) continue;
     XMFLOAT3 c = o.position, h{o.size.x / 2, o.size.y / 2, o.size.z / 2};
     if (o.shape == Shape::Mesh && o.mesh) {  // rotated, scaled local bounds -> conservative world box
       const auto& mb = *o.mesh;

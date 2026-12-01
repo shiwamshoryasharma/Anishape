@@ -27,7 +27,11 @@ Response: `{ apiVersion, requestId, ok, revision, changedIds[], diagnostics[], e
 | `scene.node.rename` / `scene.node.material` | `id`, `name` / `color?`, `roughness?`, `metallic?` | |
 | `scene.node.reparent` | `id`, `parentId` (empty = root), `keepWorld?` (default true) | cycles rejected |
 | `scene.node.delete` | `id`, `cascade?` | with dependents and no `cascade`: `HAS_DEPENDENTS` + `details.dependentIds` |
+| `scene.node.duplicate` | `id`, `offset?` (default `[0.25, 0.25, 0]`) | copies the node and everything below it with fresh ids and unique names, selects the copy, one undo step; meshes share their asset |
+| `scene.node.visibility` | `id`, `visible` (bool) | hidden nodes and their children are not drawn or picked; stored in the file only when `false` |
 | `project.rename` | `name` | undoable |
+
+Viewport commands (`AnishapeEngine.command`, not part of the document): `camera.preset` (`iso`/`front`/`right`/`top`), `viewport.frame` (`selected?`), `viewport.orthographic` (`on`), `viewport.grid` (`on`), `viewport.gizmo` (`mode`, `local?`, `snapTranslate?`, `snapAngle?`). The gizmo defaults to *translate*, so selecting an object shows it immediately.
 | `history.undo` / `history.redo` | - | refused while a transaction is open |
 | `history.begin` / `history.commit` / `history.rollback` | `label?` | drag preview: edits apply live, commit = ONE undo step |
 

@@ -57,7 +57,12 @@ std::string UuidOf(uint32_t id) {
 std::vector<render::SceneObject> BuildScene(const core::Document& doc) {
   std::vector<render::SceneObject> out;
   out.reserve(doc.nodes.size());
+  const auto hidden = [&](const core::Node& n) {  // hidden itself or through an ancestor
+    for (const core::Node* c = &n; c; c = c->parent.empty() ? nullptr : doc.Find(c->parent)) if (!c->visible) return true;
+    return false;
+  };
   for (const auto& n : doc.nodes) {
+    if (hidden(n)) continue;
     core::Transform w = doc.WorldOf(n.id);
     render::SceneObject o;
     o.id = RuntimeId(n.id);
