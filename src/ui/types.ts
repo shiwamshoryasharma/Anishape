@@ -1,6 +1,6 @@
 import type React from 'react';
 import type {View} from 'react-native';
-import type {AdapterInfo, DocNode, DocState, Feature, ImportReport, RecoveryItem, UpdateInfo, ViewportTelemetry} from '../native/engine';
+import type {AdapterInfo, DocNode, DocState, ExtrudeFeature, Feature, ImportReport, RecoveryItem, UpdateInfo, ViewportTelemetry} from '../native/engine';
 
 export type WsId = 'home' | 'model' | 'mesh' | 'assembly' | 'materials' | 'simulate' | 'script' | 'robot';
 export type Gizmo = 'none' | 'translate' | 'rotate' | 'scale';
@@ -23,11 +23,11 @@ export type Ctx = {
   vpRef: React.RefObject<View | null>;
   a: {
     newProject: () => void; openProject: () => void; save: (saveAs: boolean) => void; importDialog: () => void; exportAs: (kind: 2 | 3) => void;
-    addPrim: (kind: string) => void; addPart: () => void; duplicate: () => void; remove: () => void; deselect: () => void; undo: () => void; redo: () => void;
+    addPrim: (kind: string) => void; addPart: () => void; addCadPart: () => void; addStep: (kind: 'sketch' | 'boss' | 'cut' | 'revolve' | 'fillet' | 'chamfer' | 'boolean') => void; setFeature: (f: Feature) => void; exportDrawing: () => void; duplicate: () => void; remove: () => void; deselect: () => void; undo: () => void; redo: () => void;
     checkUpdate: () => void; installUpdate: () => void; dismissUpdate: () => void; setAutoUpdate: (on: boolean) => void;
-    about: () => void; shortcuts: () => void; importUrdf: () => void; setJoint: (id: string, value: number) => void; jointBegin: () => void; jointEnd: () => void;
+    exportScene: (kind: 4 | 5 | 6, selectionOnly: boolean) => void; about: () => void; shortcuts: () => void; importUrdf: () => void; setJoint: (id: string, value: number) => void; jointBegin: () => void; jointEnd: () => void;
     select: (id: string) => void; toggleVisible: (n: DocNode) => void; rename: (id: string, name: string) => void; transform: (patch: object) => void;
-    material: (patch: object) => void; editFeature: (mut: (f: Feature) => void) => void;
+    material: (patch: object) => void; editFeature: (mut: (f: ExtrudeFeature) => void) => void;
     setTool: (m: Gizmo) => void; setLocal: (l: boolean) => void; setSnap: (i: number) => void; frame: (selected: boolean) => void; view: (p: string) => void;
     ortho: (on: boolean) => void; grid: (on: boolean) => void; restore: () => void; discardRecovery: () => void; confirmYes: () => void; confirmNo: () => void; legacy: () => void;
   };
@@ -40,7 +40,8 @@ export const REASON = {
   sim: 'There is no physics engine yet (milestone M6).',
   script: 'Scripting is not implemented yet.',
   texture: 'Texture pixels are not loaded yet (milestone M5).',
-  feature: 'Not implemented: the CAD kernel supports sketch + extrude only.',
+  feature: 'Not implemented: sweep and loft are not in the CAD kernel yet.',
+  featureSel: 'Select a parametric part first.',
   layers: 'The document model has no layers or collections yet.',
   select: 'Select an object first.',
   cad: 'This build has no CAD kernel.',

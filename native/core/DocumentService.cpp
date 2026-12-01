@@ -6,6 +6,7 @@
 #include <set>
 
 #include "../io/MeshImport.h"
+#include "../io/SceneExport.h"
 #include "../io/UrdfImport.h"
 
 namespace anishape::core {
@@ -25,6 +26,9 @@ struct DocumentService::Ctx {
   std::shared_ptr<io::StagedImport> staged;  // scene.import: parsed BEFORE the document lock is taken
   std::shared_ptr<io::StagedRobot> robot;    // robot.import: parsed and its meshes decoded BEFORE the lock
   std::string stageErr, stageCode = "IMPORT_FAILED";
+  bool exportRan = false, exportOk = false;  // scene.export: written from a snapshot BEFORE the document lock is taken
+  std::string exportErr;
+  Json exportJson;
   CadOutcome cad;  // geometry.*: built BEFORE the document lock is taken
   bool cadRan = false;
 };
@@ -177,6 +181,11 @@ bool ParseImportOptions(const Json& p, io::ImportOptions* opt, std::string* err)
     if (u == "Y" || u == "Z") opt->upAxis = u[0];
     else if (!u.empty()) { *err = "upAxis must be \"Y\" or \"Z\""; return false; }
   }
+  if (p.Has("smoothAngle")) {  // degrees; 0 keeps the file's normals as they are
+    const double a = p["smoothAngle"].AsNumber(-1);
+    if (!(a >= 0 && a <= 180)) { *err = "smoothAngle must be 0..180 degrees"; return false; }
+    opt->smoothAngleDeg = (float)a;
+  }
   return true;
 }
 bool IsMutating(const std::string& t) {
@@ -217,6 +226,26 @@ Response DocumentService::Execute(const Request& r) {
     std::transform(e.begin(), e.end(), e.begin(), [](unsigned char ch) { return (char)std::tolower(ch); });
     return e == ".step" || e == ".stp";
   };
+  if (r.type == "scene.export") {  // glb / obj / stl / usda / urdf: works on an immutable snapshot, so a large export never blocks editing
+    const std::string f8 = r.payload["path"].AsString();
+    const std::filesystem::path fp{std::u8string(f8.begin(), f8.end())};
+    std::string format = r.payload["format"].IsString() ? r.payload["format"].AsString() : io::DetectExportFormat(fp);
+    c.exportRan = true;
+    if (f8.empty()) c.exportErr = "path is required";
+    else if (format.empty()) c.exportErr = "unknown export format: use a .glb, .obj, .stl, .usda or .urdf file name";
+    else {
+      io::ExportOptions eo;
+      eo.rootId = r.payload["id"].AsString();
+      eo.stlScale = r.payload["unit"].AsString() == "m" ? 1.0 : 1000.0;
+      io::ExportStats st;
+      auto snap = Snapshot();
+      c.exportOk = io::ExportByFormat(format, *snap, eo, fp, &st, &c.exportErr);
+      Json files = Json::MakeArray(), warns = Json::MakeArray();
+      for (const auto& f : st.files) files.Push(f);
+      for (const auto& w : st.warnings) warns.Push(w);
+      c.exportJson = Json::MakeObject().Set("format", format).Set("files", std::move(files)).Set("nodes", (uint64_t)st.nodes).Set("geometries", (uint64_t)st.geometries).Set("triangles", (uint64_t)st.triangles).Set("warnings", std::move(warns));
+    }
+  }
   if (r.type == "robot.import") {  // URDF: parse, validate, resolve and decode every mesh outside the document lock
     auto sr = std::make_shared<io::StagedRobot>();
     io::UrdfOptions uo;
@@ -448,6 +477,19 @@ bool DocumentService::Dispatch(const Request& r, Ctx& c, Response&) {
     std::string verr;
     if (!doc_.Validate(&verr)) return err("VALIDATION_ERROR", verr);
     c.result = std::move(res);
+    return true;
+  }
+  if (t == "geometry.exportDrawing") {
+    Node* n = nullptr;
+    if (!needNode(p["id"].AsString(), &n)) return false;
+    const std::string out8 = p["path"].AsString();
+    if (out8.empty()) return err("VALIDATION_ERROR", "path is required");
+    if (!cadExportDrawing) return err("UNSUPPORTED", "this build has no CAD kernel");
+    if (n->kind != Kind::Part) return err("UNSUPPORTED", "drawings need a parametric part (imported meshes have no B-rep)");
+    std::string perr, werr;
+    Json info = Json::MakeObject();
+    if (!cadExportDrawing(Json::Parse(n->feature, &perr), n->name, out8, &info, &werr)) return err("EXPORT_FAILED", werr);
+    c.result = info.Set("path", out8);
     return true;
   }
   if (t == "geometry.exportStep" || t == "geometry.exportStl") {
@@ -712,6 +754,11 @@ bool DocumentService::Dispatch(const Request& r, Ctx& c, Response&) {
     c.mutated = true;
     selection_ = {copies.front().id};
     return true;
+  }
+  if (t == "scene.export") {
+    if (!c.exportOk) return err("EXPORT_FAILED", c.exportErr.empty() ? "export failed" : c.exportErr);
+    c.result = c.exportJson;
+    return true;  // read-only: no revision, no history
   }
   if (t == "robot.import") {
     if (!c.robot) return err("IMPORT_FAILED", c.stageErr.empty() ? "import failed" : c.stageErr);

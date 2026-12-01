@@ -73,12 +73,26 @@ export type DocNode = {
   visible?: boolean;  // absent = visible
   joint?: Joint;      // robot link frames: the joint that attaches the link to its parent
 };
-/** Parametric part (see native/cad/Cad.h): sketch profiles extruded along the plane normal. Lengths in metres. */
+/** Parametric part (see native/cad/Cad.h). Lengths in metres, angles in degrees. A bare extrude is the one-feature special case of a part. */
 export type Profile =
   | {kind: 'rect'; x: number; y: number; w: number; h: number; hole?: boolean}
   | {kind: 'circle'; cx: number; cy: number; r: number; hole?: boolean}
+  | {kind: 'ellipse'; cx: number; cy: number; rx: number; ry: number; rot?: number; hole?: boolean}
+  | {kind: 'slot'; x1: number; y1: number; x2: number; y2: number; w: number; hole?: boolean}
+  | {kind: 'ngon'; cx: number; cy: number; r: number; n: number; rot?: number; hole?: boolean}
   | {kind: 'polygon'; points: [number, number][]; hole?: boolean};
-export type Feature = {type: 'extrude'; sketch: {plane: 'XY' | 'XZ' | 'YZ'; offset?: number; profiles: Profile[]}; depth: number; symmetric?: boolean};
+export type Sketch = {plane: 'XY' | 'XZ' | 'YZ'; offset?: number; profiles: Profile[]};
+export type ExtrudeFeature = {type: 'extrude'; sketch: Sketch; depth: number; symmetric?: boolean};
+type StepCommon = {suppressed?: boolean};
+export type Step =
+  | ({type: 'sketch'; id: string} & Sketch & StepCommon)
+  | ({type: 'extrude'; sketch?: string; depth?: number; through?: boolean; symmetric?: boolean; mode?: 'add' | 'cut' | 'intersect'} & StepCommon)
+  | ({type: 'revolve'; sketch?: string; angle?: number; axis?: 'u' | 'v'; axisOffset?: number; mode?: 'add' | 'cut' | 'intersect'} & StepCommon)
+  | ({type: 'fillet'; radius: number; edges?: string | string[]} & StepCommon)
+  | ({type: 'chamfer'; distance: number; edges?: string | string[]} & StepCommon)
+  | ({type: 'primitive'; shape: 'box' | 'cylinder' | 'sphere'; mode?: 'add' | 'cut' | 'intersect'; axis?: 'X' | 'Y' | 'Z'; [k: string]: any} & StepCommon);
+export type PartFeature = {type: 'part'; features: Step[]; rollback?: number};
+export type Feature = ExtrudeFeature | PartFeature;
 
 /** Joint metadata stored on a robot link frame (native/io/UrdfImport.cpp). Angles in radians, lengths in metres. */
 export type Joint = {type: 'fixed' | 'revolute' | 'continuous' | 'prismatic'; name: string; axis: V3; limited: boolean; lower: number; upper: number; effort: number; velocity: number; q: number};
@@ -141,12 +155,19 @@ export const importRobot = async (path: string, opts: {packageRoots?: Record<str
   return JSON.parse(await raw!.docCommandAsync(JSON.stringify({apiVersion: 1, requestId: `urdf-${Date.now()}`, type: 'robot.import', payload: {path, ...opts}, expectedRevision: knownRevision})));
 };
 
+export type ExportResult = {format: string; files: string[]; nodes: number; geometries: number; triangles: number; warnings: string[]};
+/** scene.export: USD (.usda), glTF (.glb), OBJ, STL or URDF (+ STL meshes), written from a snapshot off the UI thread; read-only. */
+export const exportScene = async (path: string, opts: {id?: string; unit?: 'mm' | 'm'} = {}): Promise<DocResponse> => {
+  await docState();
+  return JSON.parse(await raw!.docCommandAsync(JSON.stringify({apiVersion: 1, requestId: `export-${Date.now()}`, type: 'scene.export', payload: {path, ...opts}, expectedRevision: knownRevision})));
+};
+
 export type ProjectResult = {ok: boolean; error?: string; cancelled?: boolean; path?: string};
 export const projectNew = async (): Promise<ProjectResult> => JSON.parse(await raw!.projectNew());
 export const projectOpen = async (path = ''): Promise<ProjectResult> => JSON.parse(await raw!.projectOpen(path));
 export const projectSave = async (path = '', saveAs = false): Promise<ProjectResult> => JSON.parse(await raw!.projectSave(path, saveAs));
 export const cadAvailable = async (): Promise<boolean> => (raw ? raw.cadAvailable() : false);
-export const pickExportFile = async (kind: 2 | 3, suggested: string): Promise<ProjectResult> => JSON.parse(await raw!.pickExportFile(kind, suggested));
+export const pickExportFile = async (kind: 2 | 3 | 7, suggested: string): Promise<ProjectResult> => JSON.parse(await raw!.pickExportFile(kind, suggested));
 export const pickMeshFile = async (): Promise<ProjectResult> => JSON.parse(await raw!.pickMeshFile());
 export const autosaveNow = async (): Promise<ProjectResult> => JSON.parse(await raw!.autosaveNow());
 export type RecoveryItem = {file: string; projectId: string; name: string};

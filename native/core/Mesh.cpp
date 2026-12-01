@@ -1,6 +1,7 @@
 #include "Mesh.h"
 
 #include <algorithm>
+#include <unordered_map>
 #include <cmath>
 #include <cstring>
 
@@ -187,6 +188,112 @@ double MeshAsset::Area() const {
     s += 0.5 * std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
   }
   return s;
+}
+
+
+// ---------------------------------------------------------------- crease-angle smoothing
+namespace {
+struct CellKey {
+  int64_t x, y, z;
+  bool operator==(const CellKey& o) const { return x == o.x && y == o.y && z == o.z; }
+};
+struct CellHash {
+  size_t operator()(const CellKey& k) const {
+    uint64_t h = (uint64_t)k.x * 0x9E3779B97F4A7C15ull;
+    h ^= (uint64_t)k.y * 0xC2B2AE3D27D4EB4Full + (h << 6) + (h >> 2);
+    h ^= (uint64_t)k.z * 0x165667B19E3779F9ull + (h << 6) + (h >> 2);
+    return (size_t)h;
+  }
+};
+}  // namespace
+
+bool MeshAsset::SmoothNormals(float creaseDeg, bool force) {
+  const size_t nv = VertexCount(), nt = TriangleCount();
+  if (nv == 0 || nt == 0 || creaseDeg <= 0.f) return false;
+  // face normals (unit) and area-weighted vectors
+  std::vector<float> fn(nt * 3), fv(nt * 3);
+  for (size_t t = 0; t < nt; ++t) {
+    const float* a = &positions[indices[t * 3] * 3];
+    const float* b = &positions[indices[t * 3 + 1] * 3];
+    const float* c = &positions[indices[t * 3 + 2] * 3];
+    const float e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, e2[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+    const float n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+    const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    for (int k = 0; k < 3; ++k) { fv[t * 3 + k] = n[k]; fn[t * 3 + k] = len > 1e-20f ? n[k] / len : 0.f; }
+  }
+  if (!force && !normals.empty()) {  // keep authored smooth normals: only repair meshes that are shaded flat
+    size_t flat = 0, total = 0;
+    for (size_t t = 0; t < nt; t += (nt > 20000 ? 7 : 1))
+      for (int k = 0; k < 3; ++k) {
+        const float* n = &normals[indices[t * 3 + k] * 3];
+        if (n[0] * fn[t * 3] + n[1] * fn[t * 3 + 1] + n[2] * fn[t * 3 + 2] > 0.995f) ++flat;
+        ++total;
+      }
+    if (total && (double)flat / (double)total < 0.6) return false;
+  }
+  // weld vertices that share a position (0.01 mm) so that unindexed sources (STL, per-face DAE) can be smoothed
+  float lo[3] = {positions[0], positions[1], positions[2]}, hi[3] = {lo[0], lo[1], lo[2]};
+  for (size_t v = 1; v < nv; ++v)
+    for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], positions[v * 3 + k]); hi[k] = std::max(hi[k], positions[v * 3 + k]); }
+  const double diag = std::sqrt(std::pow((double)hi[0] - lo[0], 2) + std::pow((double)hi[1] - lo[1], 2) + std::pow((double)hi[2] - lo[2], 2));
+  const double cell = std::max(1e-6, std::min(1e-5, diag * 1e-6));
+  std::unordered_map<CellKey, uint32_t, CellHash> weld;
+  weld.reserve(nv);
+  std::vector<uint32_t> weldOf(nv);
+  for (size_t v = 0; v < nv; ++v) {
+    const CellKey k{(int64_t)std::llround(positions[v * 3] / cell), (int64_t)std::llround(positions[v * 3 + 1] / cell), (int64_t)std::llround(positions[v * 3 + 2] / cell)};
+    weldOf[v] = weld.try_emplace(k, (uint32_t)weld.size()).first->second;
+  }
+  const size_t nw = weld.size();
+  // triangles incident to each welded vertex (CSR)
+  std::vector<uint32_t> start(nw + 1, 0), fill(nw, 0), tris(nt * 3);
+  for (size_t i = 0; i < nt * 3; ++i) ++start[weldOf[indices[i]] + 1];
+  for (size_t w = 0; w < nw; ++w) start[w + 1] += start[w];
+  for (size_t t = 0; t < nt; ++t)
+    for (int k = 0; k < 3; ++k) { const uint32_t w = weldOf[indices[t * 3 + k]]; tris[start[w] + fill[w]++] = (uint32_t)t; }
+  const float cosCrease = std::cos(creaseDeg * 3.14159265f / 180.f);
+  // one output vertex per (welded position, quantised normal)
+  struct OutKey {
+    uint32_t w;
+    int16_t nx, ny, nz;
+    bool operator==(const OutKey& o) const { return w == o.w && nx == o.nx && ny == o.ny && nz == o.nz; }
+  };
+  struct OutHash {
+    size_t operator()(const OutKey& k) const { return (size_t)((uint64_t)k.w * 0x9E3779B97F4A7C15ull ^ ((uint64_t)(uint16_t)k.nx << 32) ^ ((uint64_t)(uint16_t)k.ny << 16) ^ (uint16_t)k.nz); }
+  };
+  std::unordered_map<OutKey, uint32_t, OutHash> outMap;
+  outMap.reserve(nv);
+  std::vector<float> np, nn;
+  std::vector<uint32_t> ni(indices.size());
+  np.reserve(nv * 3);
+  nn.reserve(nv * 3);
+  for (size_t t = 0; t < nt; ++t) {
+    for (int k = 0; k < 3; ++k) {
+      const uint32_t v = indices[t * 3 + k], w = weldOf[v];
+      float s[3] = {0, 0, 0};
+      const uint32_t b = start[w], e = std::min<uint32_t>(start[w + 1], b + 96);  // a vertex shared by hundreds of faces (a cone tip) is capped
+      for (uint32_t i = b; i < e; ++i) {
+        const size_t u = tris[i];
+        if (fn[u * 3] * fn[t * 3] + fn[u * 3 + 1] * fn[t * 3 + 1] + fn[u * 3 + 2] * fn[t * 3 + 2] >= cosCrease)
+          for (int c = 0; c < 3; ++c) s[c] += fv[u * 3 + c];
+      }
+      float len = std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+      if (len < 1e-20f) { for (int c = 0; c < 3; ++c) s[c] = fn[t * 3 + c]; len = std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]); }
+      if (len < 1e-20f) { s[0] = 0; s[1] = 0; s[2] = 1; len = 1; }
+      for (int c = 0; c < 3; ++c) s[c] /= len;
+      const OutKey key{w, (int16_t)std::lround(s[0] * 1000.f), (int16_t)std::lround(s[1] * 1000.f), (int16_t)std::lround(s[2] * 1000.f)};
+      auto it = outMap.find(key);
+      if (it == outMap.end()) {
+        it = outMap.emplace(key, (uint32_t)(np.size() / 3)).first;
+        for (int c = 0; c < 3; ++c) { np.push_back(positions[v * 3 + c]); nn.push_back(s[c]); }
+      }
+      ni[t * 3 + k] = it->second;
+    }
+  }
+  positions = std::move(np);
+  normals = std::move(nn);
+  indices = std::move(ni);
+  return true;
 }
 
 }  // namespace anishape::core

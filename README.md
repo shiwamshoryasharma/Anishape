@@ -31,7 +31,9 @@ You build links in 3D, attach joints with a click, tune materials, and drive the
 the UI or from your own scripts over a local API. When you are done, export to the formats
 your pipeline already uses.
 
-> **Alpha 3 preview 1 (`0.1.0-alpha.3`): an experimental, partial build** with the first installer, URDF robot import and a standard desktop layout (docking and multi-window are **not** in it; see [the release notes](docs/releases/v0.1.0-alpha.3.md)).
+> **Alpha 4 preview (`0.1.0-alpha.4`): an experimental, partial build.** Smooth-shaded, flicker-free 3D; URDF import with **export to USD, glTF, URDF, OBJ and STL**; parametric CAD with a feature history (sketch, extrude / cut, revolve, fillet, chamfer, booleans, rollback, suppression), STEP I/O and SVG / DXF **drawings**. Docking, multi-window / multi-viewport and sketch constraints are **not** in this build. Alpha.3 installs cannot self-update (fixed in alpha.4): install this one by hand once. See [docs/releases/v0.1.0-alpha.4.md](docs/releases/v0.1.0-alpha.4.md) for what was checked and what was not.
+>
+> **Earlier: alpha 3 preview 1 (`0.1.0-alpha.3`): an experimental, partial build** with the first installer, URDF robot import and a standard desktop layout (docking and multi-window are **not** in it; see [the release notes](docs/releases/v0.1.0-alpha.3.md)).
 >
 > **Earlier: alpha preview 2 (`0.1.0-alpha.2`).** It contains the first
 > milestones (M0-M3) of the rewrite as a **native workbench** (`Anishape-Workbench.cmd`) next to the
@@ -74,7 +76,7 @@ Run `Anishape-Workbench.cmd` (or `AnishapeStudio.exe --viewport-lab`):
 
 ## Install
 
-1. Download `Anishape-Setup-0.1.0-alpha.3-win-x64.exe` from the [latest release](https://github.com/shiwamshoryasharma/Anishape/releases), check its SHA-256 against the `.sha256` asset, and run it (per-user, no administrator rights, you choose the folder). A portable `.zip` is attached too.
+1. Download `Anishape-Setup-0.1.0-alpha.4-win-x64.exe` from the [latest release](https://github.com/shiwamshoryasharma/Anishape/releases), check its SHA-256 against the `.sha256` asset, and run it (per-user, no administrator rights, you choose the folder). A portable `.zip` is attached too.
 2. Start **Anishape** from the Start menu. `AnishapeStudio.exe` opens the native workbench; `AnishapeStudio.exe --legacy` (Start menu: "Anishape (legacy URDF studio)") opens the alpha-1 studio.
 3. **Updates:** the app checks this repository's releases after start (Help > Check for updates...; the automatic check can be switched off). A newer release with an installer shows an *Install and restart* banner; the download is verified against the release's SHA-256 file first. See `docs/releases/v0.1.0-alpha.3.md`.
 

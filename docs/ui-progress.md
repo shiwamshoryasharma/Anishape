@@ -99,7 +99,7 @@ Found by running the app: `accessibilityValue` with non-integer numbers makes Re
 ## Not done (V3 blockers, in contract order)
 
 - **V3-2 native multi-window spike was not started.** No second top-level window, no second viewport, no docking drag/tab/split/float, no multi-monitor layouts, no saved layouts. These are P0 in the contract: **Alpha.3 is therefore not complete.**
-- Feature history with rollback, sketch constraints, mesh editing, assembly mates, authoring links/joints, collision/inertia, URDF export, physics, scripting.
+- Sketch constraints and mouse-driven sketching, sweep / loft / shell / pattern, mesh editing, assembly mates, authoring links/joints, collision/inertia, physics, scripting. (Feature history with rollback, fillet / chamfer / revolve / booleans, scene export to USD / glTF / URDF / OBJ / STL and SVG / DXF drawings arrived in alpha.4; see docs/releases/v0.1.0-alpha.4.md. Their UI was type-checked and its generators were checked against the real kernel, but the new Features panel and export buttons were not clicked in the running app: only headless tests were run in that session.)
 - Menu keyboard navigation, recent projects, clipboard, multi-selection.
 - Not verified: the update **install** step on a machine that has an older version installed (the download and checksum check was verified end to end, see below); DPI other than 125 %, high contrast, reduced motion, other GPUs, a clean machine, the interactive installer wizard beyond rendering the form, performance benchmarks.
 - The original "URDF import fails" report could not be tied to a cause (no failing file was supplied).

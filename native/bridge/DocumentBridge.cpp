@@ -42,6 +42,12 @@ static void InstallCadHooks(core::DocumentService& d) {
   };
   d.cadBuild = [outcome](const Json& f, const std::string& n) { return outcome(cad::Build(f, n), true); };
   d.cadExportStep = [](const Json& f, const std::string& p, std::string* e) { return cad::ExportStep(f, p, e); };
+  d.cadExportDrawing = [](const Json& f, const std::string& t, const std::string& p, Json* info, std::string* e) {
+    cad::DrawingInfo di;
+    if (!cad::ExportDrawing(f, t, p, &di, e)) return false;
+    *info = Json::MakeObject().Set("format", di.format).Set("scale", di.scale).Set("widthMm", di.widthMm).Set("depthMm", di.depthMm).Set("heightMm", di.heightMm).Set("lines", (uint64_t)di.lines);
+    return true;
+  };
   d.cadImportStep = [outcome](const std::string& p) { return outcome(cad::ImportStep(p), false); };
 }
 #endif
@@ -104,6 +110,14 @@ std::string PickPath(bool save, const std::string& suggested, int kind = 0) {
         if (kind == 1) dlg->SetFileTypes(2, meshSpec);
         else if (kind == 2) { dlg->SetFileTypes(1, stepSpec); dlg->SetDefaultExtension(L"step"); }
         else if (kind == 3) { dlg->SetFileTypes(1, stlSpec); dlg->SetDefaultExtension(L"stl"); }
+        else if (kind == 4) {  // whole scene or selection: the chosen file type decides the format
+          COMDLG_FILTERSPEC sceneSpec[] = {{L"USD (*.usda)", L"*.usda;*.usd"}, {L"glTF binary (*.glb)", L"*.glb"}, {L"URDF robot (*.urdf)", L"*.urdf"}, {L"Wavefront OBJ (*.obj)", L"*.obj"}, {L"STL, all parts merged (*.stl)", L"*.stl"}};
+          dlg->SetFileTypes(5, sceneSpec);
+          dlg->SetDefaultExtension(L"usda");
+        }
+        else if (kind == 5) { COMDLG_FILTERSPEC s5[] = {{L"URDF robot (*.urdf)", L"*.urdf"}}; dlg->SetFileTypes(1, s5); dlg->SetDefaultExtension(L"urdf"); }
+        else if (kind == 7) { COMDLG_FILTERSPEC s7[] = {{L"SVG drawing (*.svg)", L"*.svg"}, {L"DXF drawing (*.dxf)", L"*.dxf"}}; dlg->SetFileTypes(2, s7); dlg->SetDefaultExtension(L"svg"); }
+        else if (kind == 6) { COMDLG_FILTERSPEC s6[] = {{L"USD (*.usda)", L"*.usda;*.usd"}}; dlg->SetFileTypes(1, s6); dlg->SetDefaultExtension(L"usda"); }
         else { dlg->SetFileTypes(1, projectSpec); dlg->SetDefaultExtension(L"anishape"); }
         if (save && !suggested.empty()) dlg->SetFileName(Wide(suggested).c_str());
         HWND owner = FindWindowW(nullptr, L"Anishape");

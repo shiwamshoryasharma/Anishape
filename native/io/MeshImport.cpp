@@ -379,6 +379,21 @@ bool ImportMeshFile(const fs::path& file, const ImportOptions& opt, StagedImport
     return false;
   }
   if (ok && out->nodes.empty()) { if (err) *err = "the file contains no mesh geometry"; return false; }
+  if (ok && opt.smoothAngleDeg > 0.f) {  // flat-shaded sources (STL, per-face COLLADA) look like boxes: smooth them within the crease angle
+    std::vector<std::shared_ptr<core::MeshAsset>> unique;
+    std::vector<int> remap(out->assets.size(), -1);
+    for (size_t i = 0; i < out->assets.size(); ++i) {
+      auto& a = out->assets[i];
+      if (a->SmoothNormals(opt.smoothAngleDeg, false)) {
+        std::string ferr;
+        if (!a->Finalize(&ferr)) { if (err) *err = "smoothing failed: " + ferr; return false; }
+      }
+      for (size_t j = 0; j < unique.size(); ++j) if (unique[j]->id == a->id) { remap[i] = (int)j; break; }
+      if (remap[i] < 0) { unique.push_back(a); remap[i] = (int)unique.size() - 1; }
+    }
+    for (auto& n : out->nodes) if (n.asset >= 0) n.asset = remap[(size_t)n.asset];
+    out->assets = std::move(unique);
+  }
   return ok;
 }
 

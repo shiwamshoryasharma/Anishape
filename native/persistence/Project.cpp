@@ -19,7 +19,7 @@ static std::vector<uint8_t> Bytes(const std::string& s) { return std::vector<uin
 
 std::vector<uint8_t> SerializeProject(const Document& doc) {
   Json manifest = Json::MakeObject();
-  manifest.Set("format", "anishape").Set("schemaVersion", kSchemaVersion).Set("appVersion", "0.1.0-alpha.3");
+  manifest.Set("format", "anishape").Set("schemaVersion", kSchemaVersion).Set("appVersion", "0.1.0-alpha.4");
   Json assetList = Json::MakeArray();
   std::vector<ArchiveEntry> entries;
   for (const auto& id : doc.ReferencedAssets()) {
@@ -91,6 +91,27 @@ bool OpenProject(const fs::path& path, Document* doc, std::string* err) {
   return ReadFileBytes(path, &b, err) && OpenProjectBytes(b, doc, err);
 }
 
+/// Renames `from` over `to` in ONE operation with POSIX semantics (Windows 10 1709+): unlike ReplaceFileW there is no instant in which the
+/// target does not exist, so a crash or kill during the replace leaves either the old or the new file. Returns false when unsupported.
+static BOOL AtomicRename(const fs::path& from, const fs::path& to) {
+  HANDLE h = CreateFileW(from.c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return FALSE;
+  const std::wstring name = to.wstring();
+  std::vector<char> buf(sizeof(FILE_RENAME_INFO) + name.size() * sizeof(wchar_t));
+  auto* ri = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
+  ri->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+  ri->RootDirectory = nullptr;
+  ri->FileNameLength = (DWORD)(name.size() * sizeof(wchar_t));
+  memcpy(ri->FileName, name.c_str(), name.size() * sizeof(wchar_t));
+  const BOOL ok = SetFileInformationByHandle(h, FileRenameInfoEx, ri, (DWORD)buf.size());
+  CloseHandle(h);
+  if (ok) {  // make the rename durable
+    HANDLE d = CreateFileW(to.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (d != INVALID_HANDLE_VALUE) { FlushFileBuffers(d); CloseHandle(d); }
+  }
+  return ok;
+}
+
 static bool WriteDurable(const fs::path& p, const std::vector<uint8_t>& b, std::string* err) {
   HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
   if (h == INVALID_HANDLE_VALUE) { if (err) *err = "cannot create temp file (error " + std::to_string(GetLastError()) + ")"; return false; }
@@ -130,9 +151,11 @@ bool SaveProject(const fs::path& path, const Document& doc, std::string* err) {
     fs::remove(tmp, ec);
     return false;
   }
-  BOOL ok;
-  if (fs::exists(path, ec)) ok = ReplaceFileW(path.c_str(), tmp.c_str(), nullptr, REPLACEFILE_WRITE_THROUGH, nullptr, nullptr);
-  else ok = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH);
+  BOOL ok = AtomicRename(tmp, path);  // one filesystem operation: the target is never absent, not even if the process dies inside it
+  if (!ok) {                           // older Windows / unusual filesystem: the previous (two-step) replace
+    if (fs::exists(path, ec)) ok = ReplaceFileW(path.c_str(), tmp.c_str(), nullptr, REPLACEFILE_WRITE_THROUGH, nullptr, nullptr);
+    else ok = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH);
+  }
   if (!ok) {
     if (err) *err = "could not replace " + path.string() + " (error " + std::to_string(GetLastError()) + "); the previous file is unchanged";
     fs::remove(tmp, ec);

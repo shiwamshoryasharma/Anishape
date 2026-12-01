@@ -206,6 +206,7 @@ class Renderer {
   ComPtr<ID3D12Resource> backbuffers_[kFrames];
   ComPtr<ID3D12Resource> offscreen_;
   ComPtr<ID3D12Resource> depth_;
+  ComPtr<ID3D12Resource> msaaColor_;  // 4x multisampled colour target; resolved into the final target at the end of each frame
   ComPtr<ID3D12DescriptorHeap> rtvHeap_, dsvHeap_;
   uint32_t rtvSize_ = 0;
   uint32_t width_ = 0, height_ = 0;

@@ -22,6 +22,7 @@ namespace {
 constexpr DXGI_FORMAT kBackFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
 constexpr DXGI_FORMAT kRtvFormat = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;  // sRGB view over UNORM flip-model buffers
 constexpr DXGI_FORMAT kDepthFormat = DXGI_FORMAT_D32_FLOAT;
+constexpr UINT kMsaa = 4;  // multisampling: smooth silhouettes and edges
 
 const char* kShaderSource = R"HLSL(
 cbuffer Cb : register(b0) {
@@ -47,12 +48,14 @@ float4 PSMesh(MeshP i) : SV_TARGET {
   float3 N = normalize(i.n);
   float3 V = normalize(misc.xyz - i.wp);
   float3 L = normalize(float3(0.45, -0.35, 0.85));
+  float3 L2 = normalize(float3(-0.6, 0.5, 0.25));   // cool fill from the opposite side keeps shadowed faces readable
   float3 H = normalize(L + V);
   float ndl = saturate(dot(N, L));
-  float3 hemi = lerp(float3(0.05, 0.06, 0.09), float3(0.26, 0.30, 0.40), N.z * 0.5 + 0.5);
-  float spec = pow(saturate(dot(N, H)), 48.0) * 0.35;
+  float fill = saturate(dot(N, L2));
+  float3 hemi = lerp(float3(0.08, 0.09, 0.13), float3(0.34, 0.38, 0.48), N.z * 0.5 + 0.5);
+  float spec = pow(saturate(dot(N, H)), 56.0) * 0.30;
   float fres = pow(1.0 - saturate(dot(N, V)), 3.0);
-  float3 c = color.rgb * (hemi + float3(1.0, 0.97, 0.92) * ndl * 0.85) + spec + float3(0.3, 0.5, 0.9) * fres * 0.12;
+  float3 c = color.rgb * (hemi + float3(1.0, 0.97, 0.92) * ndl * 0.80 + float3(0.45, 0.55, 0.75) * fill * 0.22) + spec + float3(0.3, 0.5, 0.9) * fres * 0.16;
   if (misc2.y > 0.5) c = lerp(c, float3(0.22, 0.84, 0.93), 0.22);
   return float4(c, 1);
 }
@@ -328,7 +331,7 @@ bool Renderer::CreateSwapChain(std::string* error) {
 
 bool Renderer::CreateTargets() {
   if (!rtvHeap_) {
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kFrames, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kFrames + 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};  // + the multisampled target
     if (FAILED(device_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap_)))) return false;
     D3D12_DESCRIPTOR_HEAP_DESC dd{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
     if (FAILED(device_->CreateDescriptorHeap(&dd, IID_PPV_ARGS(&dsvHeap_)))) return false;
@@ -368,13 +371,34 @@ bool Renderer::CreateTargets() {
   dd.Height = height_;
   dd.DepthOrArraySize = dd.MipLevels = 1;
   dd.Format = kDepthFormat;
-  dd.SampleDesc.Count = 1;
+  dd.SampleDesc.Count = kMsaa;
   dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
   D3D12_CLEAR_VALUE dcv{};
   dcv.Format = kDepthFormat;
-  dcv.DepthStencil.Depth = 1.0f;
+  dcv.DepthStencil.Depth = 0.0f;
   if (FAILED(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dcv, IID_PPV_ARGS(&depth_)))) return false;
-  device_->CreateDepthStencilView(depth_.Get(), nullptr, dsvHeap_->GetCPUDescriptorHandleForHeapStart());
+  D3D12_DEPTH_STENCIL_VIEW_DESC dvd{};
+  dvd.Format = kDepthFormat;
+  dvd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+  device_->CreateDepthStencilView(depth_.Get(), &dvd, dsvHeap_->GetCPUDescriptorHandleForHeapStart());
+  {  // multisampled colour target (the final target is a resolve destination)
+    D3D12_RESOURCE_DESC md{};
+    md.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    md.Width = width_;
+    md.Height = height_;
+    md.DepthOrArraySize = md.MipLevels = 1;
+    md.Format = DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    md.SampleDesc.Count = kMsaa;
+    md.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_CLEAR_VALUE mcv{kRtvFormat, {0.01f, 0.015f, 0.03f, 1.f}};
+    if (FAILED(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &md, D3D12_RESOURCE_STATE_RENDER_TARGET, &mcv, IID_PPV_ARGS(&msaaColor_)))) return false;
+    D3D12_RENDER_TARGET_VIEW_DESC mrv{};
+    mrv.Format = kRtvFormat;
+    mrv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
+    D3D12_CPU_DESCRIPTOR_HANDLE mh = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
+    mh.ptr += (SIZE_T)kFrames * rtvSize_;
+    device_->CreateRenderTargetView(msaaColor_.Get(), &mrv, mh);
+  }
   telem_.width = width_;
   telem_.height = height_;
   return true;
@@ -384,6 +408,7 @@ void Renderer::ReleaseTargets() {
   for (auto& b : backbuffers_) b.Reset();
   offscreen_.Reset();
   depth_.Reset();
+  msaaColor_.Reset();
 }
 
 bool Renderer::CreateGpuResources(std::string* error) {
@@ -415,12 +440,12 @@ bool Renderer::CreateGpuResources(std::string* error) {
   pd.NumRenderTargets = 1;
   pd.RTVFormats[0] = kRtvFormat;
   pd.DSVFormat = kDepthFormat;
-  pd.SampleDesc.Count = 1;
+  pd.SampleDesc.Count = kMsaa;
   pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   D3D12_RENDER_TARGET_BLEND_DESC rb{};
   rb.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
   pd.BlendState.RenderTarget[0] = rb;
-  pd.DepthStencilState = {TRUE, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_COMPARISON_FUNC_LESS, FALSE, 0, 0, {}, {}};
+  pd.DepthStencilState = {TRUE, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_COMPARISON_FUNC_GREATER, FALSE, 0, 0, {}, {}};
 
   D3D12_INPUT_ELEMENT_DESC meshLayout[] = {
       {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
@@ -445,7 +470,7 @@ bool Renderer::CreateGpuResources(std::string* error) {
   rb.DestBlendAlpha = D3D12_BLEND_ZERO;
   rb.BlendOpAlpha = D3D12_BLEND_OP_ADD;
   pd.BlendState.RenderTarget[0] = rb;
-  pd.DepthStencilState = {TRUE, D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_COMPARISON_FUNC_LESS_EQUAL, FALSE, 0, 0, {}, {}};
+  pd.DepthStencilState = {TRUE, D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_COMPARISON_FUNC_GREATER_EQUAL, FALSE, 0, 0, {}, {}};
   if (Check(device_->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoLine_)), error, "PSO line") < 0) return false;
   pd.DepthStencilState = {FALSE, D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_COMPARISON_FUNC_ALWAYS, FALSE, 0, 0, {}, {}};  // gizmo overlay: always on top
   if (Check(device_->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoOverlay_)), error, "PSO overlay") < 0) return false;
@@ -632,9 +657,10 @@ XMMATRIX Renderer::ViewProj() const {
   XMFLOAT3 e = cam_.Eye();
   XMMATRIX view = XMMatrixLookAtRH(XMLoadFloat3(&e), XMLoadFloat3(&cam_.target), XMVectorSet(0, 0, 1, 0));
   float aspect = (float)width_ / (float)height_;
-  float nearZ = std::max(0.02f, cam_.distance * 0.02f), farZ = cam_.distance * 200.f + 100.f;
-  XMMATRIX proj = cam_.orthographic ? XMMatrixOrthographicRH(cam_.distance * aspect, cam_.distance, nearZ, farZ)
-                                    : XMMatrixPerspectiveFovRH(XMConvertToRadians(45.f), aspect, nearZ, farZ);
+  float nearZ = std::max(0.01f, cam_.distance * 0.01f), farZ = cam_.distance * 400.f + 200.f;
+  // reversed-Z: near maps to depth 1, far to 0 (swapped plane arguments); with a float depth buffer this removes most z-fighting
+  XMMATRIX proj = cam_.orthographic ? XMMatrixOrthographicRH(cam_.distance * aspect, cam_.distance, farZ, nearZ)
+                                    : XMMatrixPerspectiveFovRH(XMConvertToRadians(45.f), aspect, farZ, nearZ);
   return view * proj;
 }
 
@@ -643,7 +669,7 @@ void Renderer::Record(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE
   cl->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
   const float clear[4] = {0.01f, 0.015f, 0.03f, 1.f};
   cl->ClearRenderTargetView(rtv, clear, 0, nullptr);
-  cl->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.f, 0, 0, nullptr);
+  cl->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.f, 0, 0, nullptr);  // reversed-Z: far = 0
   D3D12_VIEWPORT vp{0, 0, (float)width_, (float)height_, 0, 1};
   D3D12_RECT sc{0, 0, (LONG)width_, (LONG)height_};
   cl->RSSetViewports(1, &vp);
@@ -794,7 +820,7 @@ void Renderer::RenderFrame() {
 
   ID3D12Resource* target = opt_.composition ? backbuffers_[fi].Get() : offscreen_.Get();
   D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
-  if (opt_.composition) rtv.ptr += (SIZE_T)fi * rtvSize_;
+  rtv.ptr += (SIZE_T)kFrames * rtvSize_;  // draw into the multisampled target
   if (opt_.composition) {
     auto b = Transition(target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
     list_->ResourceBarrier(1, &b);
@@ -805,6 +831,13 @@ void Renderer::RenderFrame() {
   }
   if (queryHeap_) list_->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
   Record(list_.Get(), rtv, target);
+  {  // resolve the 4 samples into the final target (still in the render-target state here)
+    D3D12_RESOURCE_BARRIER pre[2] = {Transition(msaaColor_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE), Transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_DEST)};
+    list_->ResourceBarrier(2, pre);
+    list_->ResolveSubresource(target, 0, msaaColor_.Get(), 0, kRtvFormat);
+    D3D12_RESOURCE_BARRIER post[2] = {Transition(msaaColor_.Get(), D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET), Transition(target, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)};
+    list_->ResourceBarrier(2, post);
+  }
   if (queryHeap_) {
     list_->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
     list_->ResolveQueryData(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, queryReadback_.Get(), slot * 16);
@@ -980,7 +1013,7 @@ bool Renderer::Project(const XMFLOAT3& w, float* px, float* py) const {
 void Renderer::Ray(float px, float py, XMVECTOR* o, XMVECTOR* d) const {
   XMMATRIX inv = XMMatrixInverse(nullptr, ViewProj());
   float nx = 2.f * px / (float)width_ - 1.f, ny = 1.f - 2.f * py / (float)height_;
-  XMVECTOR a = XMVector3TransformCoord(XMVectorSet(nx, ny, 0, 1), inv), b = XMVector3TransformCoord(XMVectorSet(nx, ny, 1, 1), inv);
+  XMVECTOR a = XMVector3TransformCoord(XMVectorSet(nx, ny, 1, 1), inv), b = XMVector3TransformCoord(XMVectorSet(nx, ny, 0, 1), inv);  // reversed-Z: NDC 1 = near plane
   *o = a;
   *d = XMVector3Normalize(b - a);
 }

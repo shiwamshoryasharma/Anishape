@@ -7,12 +7,13 @@ import AnishapeViewport from './native/AnishapeViewportNativeComponent';
 import {
   AdapterInfo, DocNode, DocState, DocumentEvent, RecoveryItem, ViewportEvent, ViewportTelemetry, autosaveNow, command, docCommand, docState, getAdapters,
   getTelemetry, launchArgs, nativeAvailable, onDocumentEvent, onViewportEvent, projectNew, projectOpen, projectSave, quitApp, recoveryDiscard, recoveryList,
-  recoveryRestore, launchLegacy, importMesh, importRobot, UpdateInfo, settingsGet, settingsSet, updateCheck, updateDownload, updateInstall, ImportReport, pickMeshFile, pickExportFile, cadAvailable, Feature, tempDir, testMinimizeRestore, viewportProbe, windowGeometry, writeReport,
+  recoveryRestore, launchLegacy, importMesh, importRobot, exportScene, UpdateInfo, settingsGet, settingsSet, updateCheck, updateDownload, updateInstall, ImportReport, pickMeshFile, pickExportFile, cadAvailable, Feature, ExtrudeFeature, tempDir, testMinimizeRestore, viewportProbe, windowGeometry, writeReport,
 } from './native/engine';
 import {C} from './theme';
 import Workbench, {defaultLayouts} from './ui/workbench';
 import {focusViewport} from './ui/kit';
 import {Ctx, Job, LogEntry, SNAPS, UpdateState, WsId} from './ui/types';
+import {makeSteps, toPart} from './ui/cadSteps';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const APP_VERSION: string = require('../package.json').version;
@@ -195,14 +196,47 @@ export default function ViewportLab() {
     const r = await docCommand('geometry.extrude.create', {name: 'Plate', feature: defaultPlate, translation: [doc && doc.nodes.length ? Math.max(...doc.nodes.map(n => n.translation[0])) + 0.6 : 0, 0, 0]});  // beside what is already there
     if (r.ok) { setRejected([]); command(ID, {type: 'viewport.frame', selected: true}); } else { reject(r); }
   };
+  const blankPart: Feature = {
+    type: 'part',
+    features: [{type: 'sketch', id: 'sketch1', plane: 'XY', profiles: [{kind: 'rect', x: 0, y: 0, w: 0.04, h: 0.02}]}, {type: 'extrude', sketch: 'sketch1', depth: 0.01}],
+  };
+  const addCadPart = async () => {
+    const r = await docCommand('geometry.extrude.create', {name: 'Part', feature: blankPart, translation: [doc && doc.nodes.length ? Math.max(...doc.nodes.map(n => n.translation[0])) + 0.6 : 0, 0, 0]});
+    if (r.ok) { setRejected([]); command(ID, {type: 'viewport.frame', selected: true}); } else { reject(r); }
+  };
+  /** Replaces the whole feature of the selected part: rebuilt natively as one undo step, or rejected with diagnostics that name the feature. */
+  const setFeature = async (f: Feature) => {
+    if (!sel?.feature) { return; }
+    const r = await docCommand('geometry.feature.update', {id: sel.id, feature: f});
+    if (r.ok) { setRejected([]); } else { reject(r); }
+  };
+  /** Appends a sketch / extrude / revolve / fillet / chamfer / boolean placed from the part's real bounds. */
+  const addStep = async (kind: Parameters<typeof makeSteps>[0]) => {
+    if (!sel?.feature) { return; }
+    const asset = doc?.assets?.find(x => x.id === sel.asset);
+    const f = toPart(sel.feature);
+    f.features.push(...makeSteps(kind, f, asset?.boundsMin ?? [0, 0, 0], asset?.boundsMax ?? [0.04, 0.02, 0.01]));
+    delete f.rollback;  // a new feature always applies
+    await setFeature(f);
+  };
+  const exportDrawing = async () => {
+    if (!sel) { return; }
+    const p = await pickExportFile(7, `${sel.name.replace(/[^A-Za-z0-9_-]+/g, '_')}.svg`);
+    refocus();
+    if (!p.ok || !p.path) { return; }
+    const job = startJob(`Drawing ${p.path.split(/[\\/]/).pop()}`);
+    const r = await docCommand('geometry.exportDrawing', {id: sel.id, path: p.path});
+    endJob(job, r.ok, r.ok ? `${r.result?.lines} lines, scale ${r.result?.scale >= 1 ? `${r.result.scale}:1` : `1:${Math.round(1 / r.result.scale)}`}` : r.error?.message);
+    push(r.ok ? `drawing written: ${p.path}` : `drawing failed: ${r.error?.message}`);
+  };
   const reject = (r: {error?: {message: string; details?: any}}) => {
     const diags: {message: string; entity: string}[] = r.error?.details?.diagnostics ?? [];
     setRejected(diags.length ? diags.map(d => `${d.entity}: ${d.message}`) : [r.error?.message ?? 'rejected']);
   };
   /** Edits one parameter of the selected part: the whole feature is rebuilt natively, or rejected with exact diagnostics. */
-  const editFeature = async (mut: (f: Feature) => void) => {
-    if (!sel?.feature) { return; }
-    const f: Feature = JSON.parse(JSON.stringify(sel.feature));
+  const editFeature = async (mut: (f: ExtrudeFeature) => void) => {
+    if (sel?.feature?.type !== 'extrude') { return; }
+    const f: ExtrudeFeature = JSON.parse(JSON.stringify(sel.feature));
     mut(f);
     const r = await docCommand('geometry.feature.update', {id: sel.id, feature: f});
     if (r.ok) { setRejected([]); } else { reject(r); }
@@ -216,6 +250,25 @@ export default function ViewportLab() {
     const r = await docCommand(kind === 2 ? 'geometry.exportStep' : 'geometry.exportStl', {id: sel.id, path: p.path, unit: 'mm'});
     endJob(job, r.ok, r.ok ? undefined : r.error?.message);
     push(r.ok ? `exported ${p.path}` : `export failed: ${r.error?.message}`);
+  };
+  /** Scene / robot export. kind 4 = choose the format in the dialog, 5 = URDF, 6 = USD. `selectionOnly` exports the selected node and everything below it. */
+  const exportSceneTo = async (kind: 4 | 5 | 6, selectionOnly: boolean) => {
+    if (selectionOnly && !sel) { return; }
+    const base = (selectionOnly && sel ? sel.name : doc?.meta.name || 'Anishape').replace(/[^A-Za-z0-9_-]+/g, '_');
+    const p = await pickExportFile(kind as any, `${base}.${kind === 5 ? 'urdf' : 'usda'}`);
+    refocus();
+    if (!p.ok || !p.path) { return; }
+    const name = p.path.split(/[\\/]/).pop() ?? p.path;
+    const job = startJob(`Export ${name}`);
+    setBusy(`Exporting ${name}…`);
+    try {
+      const r = await exportScene(p.path, {id: selectionOnly && sel ? sel.id : undefined});
+      endJob(job, r.ok, r.ok ? `${r.result.geometries} shapes, ${Number(r.result.triangles).toLocaleString()} triangles` : r.error?.message);
+      if (r.ok) {
+        push(`exported ${name} (${r.result.format.toUpperCase()}, ${r.result.files.length} file(s))`);
+        (r.result.warnings as string[]).slice(0, 2).forEach(w => push(`warning: ${w}`));
+      } else { push(`export failed: ${r.error?.message}`); }
+    } finally { setBusy(''); }
   };
   const doNew = async () => { await projectNew(); refresh(); };
   const doOpen = async () => { const r = await projectOpen(''); refocus(); if (!r.ok && !r.cancelled) { push(`open failed: ${r.error}`); } refresh(); };
@@ -466,11 +519,12 @@ export default function ViewportLab() {
     a: {
       checkUpdate: () => { checkUpdate(true); }, installUpdate: () => { installUpdate(); }, dismissUpdate: () => setUpd(u => ({...u, dismissed: true})),
       setAutoUpdate: on => { setAutoUpdateState(on); settingsSet({autoUpdateCheck: on}); },
+      exportScene: exportSceneTo,
       about: () => push('Anishape 0.1.0-alpha (native workbench). Unsigned preview build; see the release notes for what is and is not implemented.'),
       shortcuts: () => push('Shortcuts: Q/W/E/R tools, X world/local, F frame, Shift+F frame all, 1/3/7/0 views, Ctrl+D duplicate, Del delete, Ctrl+Z/Y undo/redo, Ctrl+N/O/S/I file, right-click context menu.'),
       importUrdf: doImport, setJoint: (id, value) => { docCommand('robot.joint.set', {id, value}).then(r => { if (!r.ok) { push(`joint: ${r.error?.message}`); } }); },
       jointBegin: () => { docCommand('history.begin', {label: 'Move joint'}); }, jointEnd: () => { docCommand('history.commit', {}); },
-      newProject: () => withDiscardCheck('new', doNew), openProject: () => withDiscardCheck('open', doOpen), save, importDialog: doImport, exportAs, addPrim, addPart,
+      newProject: () => withDiscardCheck('new', doNew), openProject: () => withDiscardCheck('open', doOpen), save, importDialog: doImport, exportAs, addPrim, addPart, addCadPart, addStep, setFeature, exportDrawing,
       duplicate: () => { if (sel) { cmd('scene.node.duplicate', {id: sel.id}); } }, remove: deleteSel, deselect: () => { cmd('scene.select', {ids: []}); },
       undo: () => { cmd('history.undo'); }, redo: () => { cmd('history.redo'); }, select: id => { cmd('scene.select', {ids: [id]}); },
       toggleVisible: n => { cmd('scene.node.visibility', {id: n.id, visible: n.visible === false}); }, rename: (id, name) => { cmd('scene.node.rename', {id, name}); },

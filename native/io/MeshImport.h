@@ -17,6 +17,7 @@ namespace anishape::io {
 struct ImportOptions {
   double unitScale = 0;  // 0 = from the file (DAE <unit>, glTF = metres, STL/OBJ = 1); otherwise multiplies every length
   char upAxis = 0;       // 0 = from the file (DAE <up_axis>, glTF = Y, STL/OBJ = Z); 'Y' or 'Z' overrides
+  float smoothAngleDeg = 50.f;  // crease angle for regenerating flat-shaded normals on import (0 = keep the file's normals as they are)
   uint64_t maxFileBytes = 768ull << 20;
 };
 

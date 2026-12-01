@@ -39,6 +39,7 @@ function makeCommands(c: Ctx, openMenu: (id: string, e: any) => void): Record<st
     mkc('file.import', 'Import…', 'Mesh, STEP or URDF…', 'Import a mesh (STL, OBJ, glTF, DAE), STEP or URDF file', {hint: 'Ctrl+I', icon: G.import, run: a.importDialog}),
     mkc('robot.importUrdf', 'Import URDF…', 'Import URDF robot…', 'Import a robot from a URDF file (meshes are resolved next to it or through package roots)', {icon: G.link, run: a.importUrdf}),
     mkc('file.exportStep', 'Export STEP…', 'STEP…', 'Export the selected part as STEP', {icon: G.export, run: () => a.exportAs(2), off: c.sel?.kind === 'part' ? undefined : 'Select a parametric part first.'}),
+    mkc('file.exportDrawing', 'Export drawing…', 'Drawing (SVG, DXF)…', 'Export a three-view drawing with hidden lines and overall dimensions', {icon: G.page, run: a.exportDrawing, off: c.sel?.kind === 'part' ? undefined : 'Select a parametric part first.'}),
     mkc('file.exportStl', 'Export STL…', 'STL…', 'Export the selected part as STL', {icon: G.export, run: () => a.exportAs(3), off: c.sel?.kind === 'part' ? undefined : 'Select a parametric part first.'}),
     mkc('edit.undo', 'Undo', 'Undo', 'Undo', {hint: 'Ctrl+Z', icon: G.undo, run: a.undo, off: c.doc && c.doc.undoDepth > 0 ? undefined : 'Nothing to undo.'}),
     mkc('edit.redo', 'Redo', 'Redo', 'Redo', {hint: 'Ctrl+Y', icon: G.redo, run: a.redo, off: c.doc && c.doc.redoDepth > 0 ? undefined : 'Nothing to redo.'}),
@@ -55,7 +56,8 @@ function makeCommands(c: Ctx, openMenu: (id: string, e: any) => void): Record<st
     mkc('create.cylinder', 'Cylinder', 'Cylinder', 'Add a cylinder', {shape: 'cylinder', run: () => a.addPrim('cylinder')}),
     mkc('create.sphere', 'Sphere', 'Sphere', 'Add a sphere', {shape: 'sphere', run: () => a.addPrim('sphere')}),
     mkc('create.frame', 'Frame', 'Axes frame', 'Add an axes frame', {shape: 'frame', run: () => a.addPrim('frame')}),
-    mkc('create.part', 'Part', 'Parametric plate (sketch + extrude)', 'Add a parametric plate (sketch + extrude)', {shape: 'part', run: a.addPart, off: c.cad ? undefined : REASON.cad}),
+    mkc('create.cadPart', 'Part+', 'Part with feature history', 'Add a parametric part you can extend with sketches, cuts, revolves, fillets and booleans', {shape: 'part', run: a.addCadPart, off: c.cad ? undefined : REASON.cad}),
+    mkc('create.part', 'Plate', 'Parametric plate (sketch + extrude)', 'Add a parametric plate (sketch + extrude)', {shape: 'part', run: a.addPart, off: c.cad ? undefined : REASON.cad}),
     mkc('view.frameSel', 'Frame selected', 'Frame selection', 'Fit the selection in view', {hint: 'F', icon: G.fit, run: () => a.frame(true)}),
     mkc('view.frameAll', 'Frame all', 'Frame all', 'Fit everything in view', {hint: 'Shift+F', icon: G.fit, run: () => a.frame(false)}),
     mkc('view.persp', 'Perspective', 'Perspective', 'Perspective camera', {run: () => a.ortho(false), active: !c.t?.ortho}),
@@ -73,14 +75,21 @@ function makeCommands(c: Ctx, openMenu: (id: string, e: any) => void): Record<st
     mkc('assembly.addLink', 'Add Link', 'Add link', 'Add a robot link', {icon: G.cube, run: () => {}, off: REASON.robot}),
     mkc('assembly.addJoint', 'Add Joint', 'Add joint', 'Add a joint between two links', {icon: G.link, run: () => {}, off: REASON.robot}),
     mkc('assembly.validate', 'Validate', 'Validate robot', 'Validate the robot', {icon: G.check, run: () => {}, off: 'Import already validates the graph; a standalone validator is not built yet.'}),
-    mkc('robot.exportUrdf', 'Export URDF…', 'Export URDF…', 'Export the robot as URDF', {run: () => {}, off: 'URDF export is not implemented yet.'}),
+    mkc('file.exportScene', 'Export scene…', 'Scene (USD, glTF, URDF, OBJ, STL)…', 'Export the whole scene; the file type you pick decides the format', {icon: G.export, run: () => a.exportScene(4, false), off: c.doc && c.doc.nodes.length ? undefined : 'The scene is empty.'}),
+    mkc('file.exportSelection', 'Export selection…', 'Selection (USD, glTF, URDF, OBJ, STL)…', 'Export the selected node and everything below it', {icon: G.export, run: () => a.exportScene(4, true), off: noSel}),
+    mkc('robot.exportUrdf', 'Export URDF…', 'Export URDF…', 'Export the robot as URDF with STL meshes next to it', {icon: G.export, run: () => a.exportScene(5, !!c.sel), off: c.doc && c.doc.nodes.some(n => n.joint) ? undefined : 'Import or build a robot with joints first.'}),
+    mkc('robot.exportUsd', 'Convert to USD…', 'Convert robot / scene to USD…', 'Write the robot or the scene as USD (.usda): hierarchy, transforms, meshes, materials, joint data', {icon: G.export, run: () => a.exportScene(6, !!c.sel && !!c.sel.joint), off: c.doc && c.doc.nodes.length ? undefined : 'The scene is empty.'}),
     mkc('sim.play', 'Run', 'Play', 'Run the simulation', {icon: G.play, run: () => {}, off: REASON.sim}),
     mkc('sim.pause', 'Pause', 'Pause', 'Pause', {icon: G.pause, run: () => {}, off: REASON.sim}),
     mkc('sim.step', 'Step', 'Step', 'Advance one step', {icon: G.step, run: () => {}, off: REASON.sim}),
     mkc('sim.reset', 'Reset', 'Reset', 'Restore the authored pose', {icon: G.refresh, run: () => {}, off: REASON.sim}),
     mkc('script.run', 'Run script', 'Run script', 'Run a script', {icon: G.play, run: () => {}, off: REASON.script}),
     mkc('mat.texture', 'Import texture', 'Import texture', 'Assign an image texture', {icon: G.import, run: () => {}, off: REASON.texture}),
-    ...['sketch:Sketch', 'revolve:Revolve', 'sweep:Sweep', 'loft:Loft', 'fillet:Fillet', 'chamfer:Chamfer', 'boolean:Boolean'].map(x => {
+    ...(['sketch:Sketch:Add a sketch on a plane', 'boss:Boss:Extrude a sketch to add material', 'cut:Cut:Cut a hole through the part', 'revolve:Revolve:Revolve a profile about an axis', 'fillet:Fillet:Round edges', 'chamfer:Chamfer:Bevel edges', 'boolean:Boolean:Combine with a box, cylinder or sphere'] as const).map(x => {
+      const [k, n, tip] = x.split(':');
+      return mkc('model.' + k, n, n, tip, {icon: G.repair, run: () => a.addStep(k as any), off: sel?.kind === 'part' && c.cad ? undefined : c.cad ? REASON.featureSel : REASON.cad});
+    }),
+    ...['sweep:Sweep', 'loft:Loft'].map(x => {
       const [k, n] = x.split(':');
       return mkc('model.' + k, n, n, n, {run: () => {}, off: REASON.feature});
     }),
@@ -92,10 +101,10 @@ const DOC = ['file.new', 'file.open', 'file.save', 'file.import', '|', 'edit.und
 const TOOLS = ['tool.select', 'tool.move', 'tool.rotate', 'tool.scale'];
 const TOOLBARS: Record<WsId, string[]> = {
   home: ['file.new', 'file.open', 'file.import', 'robot.importUrdf'],
-  model: [...DOC, '|', ...TOOLS, '|', 'create.box', 'create.cylinder', 'create.sphere', 'create.frame', 'create.part', '|', 'edit.duplicate', 'edit.delete', '|', 'menu.features', 'menu.snap'],
+  model: [...DOC, '|', ...TOOLS, '|', 'create.box', 'create.cylinder', 'create.sphere', 'create.frame', 'create.cadPart', 'create.part', '|', 'edit.duplicate', 'edit.delete', '|', 'model.sketch', 'model.boss', 'model.cut', 'model.revolve', 'model.fillet', 'model.chamfer', 'model.boolean', '|', 'menu.snap'],
   mesh: [...DOC, '|', ...TOOLS, '|', 'edit.duplicate', 'edit.delete', '|', 'view.grid', 'view.frameSel', '|', 'menu.snap'],
   assembly: [...DOC, '|', ...TOOLS, '|', 'edit.duplicate', 'edit.delete', '|', 'view.local', 'menu.snap'],
-  robot: [...DOC, '|', ...TOOLS, '|', 'robot.importUrdf', 'robot.joint.zero', 'assembly.addLink', 'assembly.addJoint', 'assembly.validate', '|', 'view.local', 'menu.snap'],
+  robot: [...DOC, '|', ...TOOLS, '|', 'robot.importUrdf', 'robot.exportUrdf', 'robot.exportUsd', 'robot.joint.zero', 'assembly.addLink', 'assembly.addJoint', 'assembly.validate', '|', 'view.local', 'menu.snap'],
   materials: [...DOC, '|', 'tool.select', '|', 'mat.texture'],
   simulate: [...DOC, '|', 'sim.play', 'sim.pause', 'sim.step', 'sim.reset'],
   script: [...DOC, '|', 'script.run'],
@@ -160,21 +169,21 @@ export default function Workbench({c}: {c: Ctx}) {
   function menuItems(id: string): MenuItem[] {
     if (id === 'features') {
       const f = (k: string): MenuItem => ci(k, {icon: undefined});
-      return [{label: 'Extrude a plate (sketch + extrude)', disabled: !!cmds['create.part'].off, reason: cmds['create.part'].off, onPress: c.a.addPart, icon: G.repair}, SEP, f('model.sketch'), f('model.revolve'), f('model.sweep'), f('model.loft'), f('model.fillet'), f('model.chamfer'), f('model.boolean')];
+      return [ci('create.cadPart', {icon: G.repair}), {label: 'Quick plate (sketch + extrude)', disabled: !!cmds['create.part'].off, reason: cmds['create.part'].off, onPress: c.a.addPart, icon: G.repair}, SEP, f('model.sketch'), f('model.boss'), f('model.cut'), f('model.revolve'), f('model.fillet'), f('model.chamfer'), f('model.boolean'), SEP, f('model.sweep'), f('model.loft'), SEP, ci('file.exportDrawing', {icon: undefined})];
     }
     if (id === 'snap') { return SNAPS.map((s, i) => ({label: i === 0 ? 'Snapping off' : `Snap ${s.label} / ${s.a}°`, check: c.snap === i, onPress: () => c.a.setSnap(i)})); }
     if (id === 'settings') { return [{label: 'Reset layout', icon: G.refresh, onPress: () => c.setLayouts(defaultLayouts())}, {label: 'Check for updates…', icon: G.refresh, onPress: () => c.a.checkUpdate()}, {label: 'Check for updates automatically', check: c.autoUpdate, onPress: () => c.a.setAutoUpdate(!c.autoUpdate)}, ci('app.legacy'), SEP, {label: `Anishape ${VERSION}`, disabled: true}]; }
     const menus: Record<string, MenuItem[]> = {
       File: [ci('file.new'), ci('file.open'), SEP, ci('file.save'), ci('file.saveAs'), SEP,
-        {label: 'Import', children: [ci('file.import'), ci('robot.importUrdf')]}, {label: 'Export', children: [ci('file.exportStep'), ci('file.exportStl'), ci('robot.exportUrdf')]}, SEP,
+        {label: 'Import', children: [ci('file.import'), ci('robot.importUrdf')]}, {label: 'Export', children: [ci('file.exportScene'), ci('file.exportSelection'), SEP, ci('robot.exportUrdf'), ci('robot.exportUsd'), SEP, ci('file.exportStep'), ci('file.exportStl'), ci('file.exportDrawing')]}, SEP,
         gated('Recent projects', 'Recent projects are not tracked yet.'), gated('Package project…', 'Not implemented yet.')],
       Edit: [ci('edit.undo'), ci('edit.redo'), SEP, gated('Cut / Copy / Paste', 'Clipboard is not implemented; use Duplicate.'), ci('edit.duplicate'), ci('edit.delete'), SEP, gated('Preferences…', 'Not implemented yet.')],
       View: [...views(), SEP, ci('view.frameSel'), ci('view.frameAll'), SEP, ci('view.grid'), ci('view.local'), SEP, gated('Split view / maximize viewport', 'Multiple viewports and docking are under development.')],
-      Add: [{label: 'Primitive', children: primitives()}, ci('create.frame'), ci('create.part'), SEP, ci('assembly.addLink'), ci('assembly.addJoint'), gated('Light / camera / sensor / collision shape', 'Not implemented yet.')],
+      Add: [{label: 'Primitive', children: primitives()}, ci('create.frame'), ci('create.cadPart'), ci('create.part'), SEP, ci('assembly.addLink'), ci('assembly.addJoint'), gated('Light / camera / sensor / collision shape', 'Not implemented yet.')],
       Select: [ci('edit.deselect'), gated('All / Invert / By type', 'Multi-selection is not implemented yet.')],
       Object: [{label: 'Transform', children: [ci('tool.move'), ci('tool.rotate'), ci('tool.scale'), SEP, ci('edit.resetTransform')]}, ci('edit.hide'), ci('edit.duplicate'), ci('edit.delete'), SEP, gated('Group / Parent', 'Not implemented yet (reparenting exists in the API only).')],
       Tools: [{label: 'Snapping', children: SNAPS.map((s, i) => ({label: i === 0 ? 'Off' : `${s.label} / ${s.a}°`, check: c.snap === i, onPress: () => c.a.setSnap(i)}))}, {label: 'CAD features', children: menuItems('features')}, gated('Measure', 'Not implemented yet.')],
-      Robot: [ci('robot.importUrdf'), ci('robot.exportUrdf'), SEP, ci('robot.joint.zero'), SEP, ci('assembly.addLink'), ci('assembly.addJoint'), ci('assembly.validate')],
+      Robot: [ci('robot.importUrdf'), ci('robot.exportUrdf'), ci('robot.exportUsd'), SEP, ci('robot.joint.zero'), SEP, ci('assembly.addLink'), ci('assembly.addJoint'), ci('assembly.validate')],
       Simulation: [ci('sim.play'), ci('sim.pause'), ci('sim.step'), ci('sim.reset')],
       Window: [{label: 'Panels', children: [togglePanel('left'), togglePanel('right'), SEP, togglePanel('bottom', 'console'), togglePanel('bottom', 'diagnostics'), togglePanel('bottom', 'jobs'), togglePanel('bottom', 'assets'), togglePanel('bottom', 'timeline')]},
         {label: 'Layouts', children: [{label: 'Reset layout', icon: G.refresh, onPress: () => c.setLayouts(defaultLayouts())}, gated('Save layout as…', 'Saved layouts are not implemented yet.')]},

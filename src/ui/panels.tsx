@@ -1,9 +1,10 @@
 // Docked panels: scene outliner, features, inspector, material, bottom-dock panels and the Home page. All data is the real document / engine state.
 import React, {useMemo, useState} from 'react';
 import {FlatList, Pressable, ScrollView, Text, TextInput, View} from 'react-native';
-import type {DocNode, Feature} from '../native/engine';
+import type {DocNode, ExtrudeFeature, Feature, PartFeature} from '../native/engine';
 import {Badge, Btn, focusViewport, EmptyState, Ico, Num, RangeSlider, Row, SearchField, Section, ShapeIcon, StatusPill, TBtn} from './kit';
 import {G, T} from './tokens';
+import {PartDesigner} from './cad';
 import {Ctx, REASON} from './types';
 
 const rad2deg = (r: number) => (r * 180) / Math.PI;
@@ -75,27 +76,8 @@ export function SceneOutliner({c}: {c: Ctx}) {
   );
 }
 
-// ---------------------------------------------------------------- features (parametric history of the selected part)
-export function FeaturesPanel({c}: {c: Ctx}) {
-  const sel = c.sel;
-  if (!sel || sel.kind !== 'part' || !sel.feature) {
-    return <EmptyState icon={G.repair} title="No parametric part selected" body="Create a plate from the Model toolbar, then select it to see its sketch and extrude history here." />;
-  }
-  const f = sel.feature as Feature;
-  const mm = (v: number) => Math.round(v * 1e5) / 100;
-  return (
-    <ScrollView contentContainerStyle={{padding: 12, gap: 6}}>
-      <Text style={{color: T.text, fontSize: 12.5, fontWeight: '700'}}>{sel.name}</Text>
-      <Text style={{color: T.text, fontSize: 12}}>▸ Sketch · plane {f.sketch.plane}</Text>
-      {f.sketch.profiles.map((p, i) => (
-        <Text key={i} style={{color: T.text2, fontSize: 11.5, paddingLeft: 14}}>
-          {p.kind === 'rect' ? `Rectangle ${mm(p.w)} × ${mm(p.h)} mm` : p.kind === 'circle' ? `Circle Ø${mm(p.r * 2)} mm` : `Polygon, ${p.points.length} points`}{p.hole ? '  (hole)' : ''}
-        </Text>
-      ))}
-      <Text style={{color: T.text, fontSize: 12}}>▸ Extrude · {mm(f.depth)} mm{f.symmetric ? ' (symmetric)' : ''}</Text>
-    </ScrollView>
-  );
-}
+// ---------------------------------------------------------------- features (parametric history of the selected part, see cad.tsx)
+export function FeaturesPanel({c}: {c: Ctx}) { return <PartDesigner c={c} />; }
 
 // ---------------------------------------------------------------- inspector
 const reset = (label: string, onPress: () => void) => (
@@ -125,10 +107,11 @@ export function Inspector({c}: {c: Ctx}) {
   const rpy = quatToRpyDeg(sel.rotation);
   const a = c.a;
   const asset = doc?.assets?.find(x => x.id === sel.asset);
-  const f = sel.kind === 'part' ? (sel.feature as Feature | undefined) : undefined;
+  const f = sel.kind === 'part' && (sel.feature as Feature | undefined)?.type === 'extrude' ? (sel.feature as ExtrudeFeature) : undefined;
+  const hist = sel.kind === 'part' && (sel.feature as Feature | undefined)?.type === 'part' ? (sel.feature as PartFeature) : undefined;
   const mm = (v: number) => Math.round(v * 1e5) / 100;
-  const rect = f?.sketch.profiles.find(p => p.kind === 'rect' && !p.hole) as Extract<Feature['sketch']['profiles'][number], {kind: 'rect'}> | undefined;
-  const hole = f?.sketch.profiles.find(p => p.kind === 'circle' && p.hole) as Extract<Feature['sketch']['profiles'][number], {kind: 'circle'}> | undefined;
+  const rect = f?.sketch.profiles.find(p => p.kind === 'rect' && !p.hole) as Extract<ExtrudeFeature['sketch']['profiles'][number], {kind: 'rect'}> | undefined;
+  const hole = f?.sketch.profiles.find(p => p.kind === 'circle' && p.hole) as Extract<ExtrudeFeature['sketch']['profiles'][number], {kind: 'circle'}> | undefined;
   return (
     <ScrollView contentContainerStyle={{padding: 14, gap: 4}}>
       <Section title="Object">
@@ -159,7 +142,14 @@ export function Inspector({c}: {c: Ctx}) {
               {c.rejected.map((m, i) => <Text key={i} style={{color: T.text, fontSize: 11.5}}>{m}</Text>)}
             </View>
           )}
-          <Row><Btn label={'Export STEP…'} icon={G.export} onPress={() => a.exportAs(2)} /><Btn label={'Export STL…'} icon={G.export} onPress={() => a.exportAs(3)} /></Row>
+          <Row><Btn label={'Export STEP…'} icon={G.export} onPress={() => a.exportAs(2)} /><Btn label={'Export STL…'} icon={G.export} onPress={() => a.exportAs(3)} /><Btn label="Drawing…" icon={G.page} onPress={a.exportDrawing} /></Row>
+        </Section>
+      ) : null}
+      {hist ? (
+        <Section title="Feature history">
+          <Text style={{color: T.text, fontSize: 12}}>{hist.features.length} feature(s){hist.rollback !== undefined ? ` · rolled back to ${hist.rollback}` : ''}{hist.features.some(x => x.suppressed) ? ` · ${hist.features.filter(x => x.suppressed).length} suppressed` : ''}</Text>
+          <Row><Btn label="Edit features" icon={G.repair} onPress={() => c.setLayouts(ls => ({...ls, [c.ws]: {...ls[c.ws], left: {...ls[c.ws].left, open: true, tab: 'features'}}}))} /></Row>
+          <Row><Btn label="STEP…" icon={G.export} onPress={() => a.exportAs(2)} /><Btn label="STL…" icon={G.export} onPress={() => a.exportAs(3)} /><Btn label="Drawing…" icon={G.page} onPress={a.exportDrawing} /></Row>
         </Section>
       ) : null}
       {asset ? (

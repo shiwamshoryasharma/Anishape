@@ -41,6 +41,7 @@ class D3D11Interop {
   Microsoft::WRL::ComPtr<ID3D11Device1> device1_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> src_;
+  Microsoft::WRL::ComPtr<ID3D11Query> eventQuery_;  // signals that a copy out of the shared texture has finished
   uint32_t w_ = 0, h_ = 0;
 };
 

@@ -81,6 +81,7 @@ class DocumentService {
   // CAD hooks (set by hosts that link OpenCascade): build a feature into a mesh, export STEP, import STEP.
   std::function<CadOutcome(const Json& feature, const std::string& name)> cadBuild;
   std::function<bool(const Json& feature, const std::string& path, std::string* err)> cadExportStep;
+  std::function<bool(const Json& feature, const std::string& title, const std::string& path, Json* info, std::string* err)> cadExportDrawing;
   std::function<CadOutcome(const std::string& path)> cadImportStep;
   size_t maxUndoEntries = 200;
   size_t maxUndoBytes = 32u << 20;

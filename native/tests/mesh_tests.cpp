@@ -78,6 +78,53 @@ int main(int argc, char** argv) {
   const fs::path dir = Dir();
   std::string err;
 
+  printf("== crease-angle smoothing\n");
+  {
+    // a coarse flat-shaded sphere (octahedron subdivided once, every triangle with its own three vertices) and a flat-shaded cube
+    auto addTri = [](core::MeshAsset& m, const float* a, const float* b, const float* c) {
+      const uint32_t base = (uint32_t)m.VertexCount();
+      for (const float* p : {a, b, c}) for (int k = 0; k < 3; ++k) m.positions.push_back(p[k]);
+      m.indices.insert(m.indices.end(), {base, base + 1, base + 2});
+    };
+    core::MeshAsset sph;
+    const float V[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    const int F[8][3] = {{0, 2, 4}, {2, 1, 4}, {1, 3, 4}, {3, 0, 4}, {2, 0, 5}, {1, 2, 5}, {3, 1, 5}, {0, 3, 5}};
+    auto mid = [](const float* a, const float* b, float* o) { for (int k = 0; k < 3; ++k) o[k] = (a[k] + b[k]) * 0.5f; const float l = std::sqrt(o[0] * o[0] + o[1] * o[1] + o[2] * o[2]); for (int k = 0; k < 3; ++k) o[k] /= l; };
+    for (const auto& f : F) {
+      float ab[3], bc[3], ca[3];
+      mid(V[f[0]], V[f[1]], ab); mid(V[f[1]], V[f[2]], bc); mid(V[f[2]], V[f[0]], ca);
+      addTri(sph, V[f[0]], ab, ca); addTri(sph, ab, V[f[1]], bc); addTri(sph, ca, bc, V[f[2]]); addTri(sph, ab, bc, ca);
+    }
+    std::string e;
+    CHECK(sph.Finalize(&e), "flat sphere finalises");
+    const size_t flatVerts = sph.VertexCount();
+    CHECK(sph.SmoothNormals(80.f) && sph.Finalize(&e), "smoothing a flat-shaded sphere changes it");  // a coarse sphere has ~65 degree facets: needs a wider crease
+    float worst = 1;
+    for (size_t v = 0; v < sph.VertexCount(); ++v) {
+      const float* p = &sph.positions[v * 3];
+      const float* n = &sph.normals[v * 3];
+      worst = std::min(worst, p[0] * n[0] + p[1] * n[1] + p[2] * n[2]);  // the sphere is unit radius: a smooth normal equals the position
+    }
+    CHECK(worst > 0.97f, "after smoothing every vertex normal points radially out (no faceting left)");
+    CHECK(sph.VertexCount() < flatVerts && sph.TriangleCount() == 32, "vertices are shared again (fewer than 3 per triangle), triangle count unchanged");
+
+    core::MeshAsset cube;
+    const float C[8][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}};
+    const int Q[6][4] = {{0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}};
+    for (const auto& q : Q) { addTri(cube, C[q[0]], C[q[1]], C[q[2]]); addTri(cube, C[q[0]], C[q[2]], C[q[3]]); }
+    CHECK(cube.Finalize(&e), "flat cube finalises");
+    CHECK(cube.SmoothNormals(50.f) && cube.Finalize(&e), "smoothing a cube runs");
+    bool hard = true;
+    for (size_t v = 0; v < cube.VertexCount(); ++v) {
+      const float* n = &cube.normals[v * 3];
+      hard = hard && (std::fabs(n[0]) > 0.999f || std::fabs(n[1]) > 0.999f || std::fabs(n[2]) > 0.999f);  // 90 degree edges stay hard
+    }
+    CHECK(hard, "the 90 degree edges of a cube stay hard (each normal is axis-aligned)");
+    core::MeshAsset keep = sph;
+    CHECK(!keep.SmoothNormals(80.f), "meshes that already carry smooth/authored normals are left alone");
+    CHECK(Near(cube.Volume(), 1.0, 1e-6) && Near(cube.Area(), 6.0, 1e-5), "smoothing never moves geometry (volume 1, area 6)");
+  }
+
   printf("== mesh asset\n");
   {
     auto a = std::make_shared<core::MeshAsset>();

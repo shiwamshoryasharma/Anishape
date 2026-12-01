@@ -32,10 +32,13 @@ bool D3D11Interop::Init(LUID luid, std::string* error) {
   ComPtr<ID3D11Multithread> mt;
   if (SUCCEEDED(device_.As(&mt))) mt->SetMultithreadProtected(TRUE);  // the compositor shares this device
   if (FAILED(device_.As(&device1_))) return Fail(error, "ID3D11Device1", E_NOINTERFACE);
+  D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+  device_->CreateQuery(&qd, &eventQuery_);
   return true;
 }
 
 void D3D11Interop::Shutdown() {
+  eventQuery_.Reset();
   src_.Reset();
   ctx_.Reset();
   device1_.Reset();
@@ -58,6 +61,13 @@ bool D3D11Interop::OpenShared(HANDLE h, std::string* error) {
 bool D3D11Interop::CopyTo(ID3D11Texture2D* dst, int x, int y) {
   if (!src_ || !dst) return false;
   ctx_->CopySubresourceRegion(dst, 0, (UINT)x, (UINT)y, 0, src_.Get(), 0, nullptr);
+  static const bool skipWait = GetEnvironmentVariableA("ANISHAPE_NO_COPY_WAIT", nullptr, 0) > 0;  // diagnostic switch: reproduces the old unsynchronised copy
+  if (eventQuery_ && !skipWait) {  // the next D3D12 frame overwrites this texture: do not return before the copy has really finished (it flickered on heavy scenes)
+    ctx_->End(eventQuery_.Get());
+    ctx_->Flush();
+    BOOL done = FALSE;
+    for (int i = 0; i < 4000 && ctx_->GetData(eventQuery_.Get(), &done, sizeof(done), 0) == S_FALSE; ++i) Sleep(0);
+  }
   return true;
 }
 

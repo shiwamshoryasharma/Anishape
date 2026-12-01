@@ -43,6 +43,9 @@ struct MeshAsset {
   size_t TriangleCount() const { return indices.size() / 3; }
   /// Validates (finite values, index range, submesh coverage), generates missing normals, computes bounds and id.
   bool Finalize(std::string* err);
+  /// Regenerates vertex normals with crease-angle smoothing (rounded surfaces turn smooth, sharp edges stay hard). Unless `force`, meshes
+  /// that already carry authored smooth normals are left alone. Returns true when the geometry changed; call Finalize() afterwards.
+  bool SmoothNormals(float creaseDeg, bool force = false);
   std::vector<uint8_t> ContentBytes() const;  // what the id hashes
   std::vector<uint8_t> Serialize() const;
   /// Strict reader: every count and index is range-checked before use. Recomputes bounds; does NOT trust a stored id.
