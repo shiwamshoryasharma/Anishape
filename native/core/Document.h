@@ -46,10 +46,18 @@ struct Node {
   std::string asset;   // Kind::Mesh / Kind::Part: id of a MeshAsset in Document::assets
   std::string feature; // Kind::Part: canonical JSON of the parametric feature (sketch + extrude); `asset` is its tessellation
   std::string joint;   // robot link frames: canonical JSON of the joint that attaches this link to its parent (type, axis, limits, origin, current position q)
+  std::string material; // canonical JSON of the surface material graph (core/Material.h); empty = plain colour / authored mesh materials
   bool visible = true; // hidden nodes (and everything below them) are not drawn or picked; persisted only when false
   double roughness = 0.45;
   double metallic = 0.1;
   bool operator==(const Node&) const = default;
+};
+
+/// An imported picture: the ORIGINAL file bytes (PNG, JPEG, BMP, ...) content-addressed by their SHA-256. Decoding happens where pixels are needed.
+struct ImageAsset {
+  std::string id, name;
+  std::vector<uint8_t> bytes;
+  uint32_t width = 0, height = 0;
 };
 
 struct Transform {
@@ -75,6 +83,8 @@ class Document {
   /// Content-addressed mesh assets (immutable, shared between document copies). Assets stay in memory after an undo so a redo can
   /// restore the node; only assets still referenced by a node are written to a project file.
   std::map<std::string, std::shared_ptr<const MeshAsset>> assets;
+  /// Imported images (immutable, shared between document copies); only those a material graph still refers to are saved.
+  std::map<std::string, std::shared_ptr<const ImageAsset>> images;
 
   const Node* Find(const std::string& id) const;
   int IndexOf(const std::string& id) const;
@@ -86,10 +96,12 @@ class Document {
   std::string UniqueName(const std::string& base) const;
 
   Json ToJson() const;
-  static bool FromJson(const Json& j, Document* out, std::string* err, const std::map<std::string, std::shared_ptr<const MeshAsset>>* assets = nullptr);
+  static bool FromJson(const Json& j, Document* out, std::string* err, const std::map<std::string, std::shared_ptr<const MeshAsset>>* assets = nullptr,
+                       const std::map<std::string, std::shared_ptr<const ImageAsset>>* images = nullptr);
   /// Structural validation (ids, parents, cycles, finite numbers, name rules).
   bool Validate(std::string* err) const;
   std::vector<std::string> ReferencedAssets() const;
+  std::vector<std::string> ReferencedImages() const;
   uint64_t Hash() const;  // FNV-1a over the canonical JSON (mesh nodes carry their content-addressed asset id)
   bool operator==(const Document& o) const { return meta == o.meta && nodes == o.nodes; }
 };

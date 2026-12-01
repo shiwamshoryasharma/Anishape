@@ -60,6 +60,20 @@ struct MeshData {
 };
 enum class GizmoMode : uint8_t { None, Translate, Rotate, Scale };
 
+/// Decoded picture (R8G8B8A8, sRGB) handed to the renderer; the pointer is the GPU cache key, so keep one instance per image.
+struct ImageData {
+  uint32_t width = 0, height = 0;
+  std::vector<uint8_t> rgba;
+};
+/// Compiled surface material (core/Material.h): base = mix(A, B, f) or A * B, each source = tint * optional image (triplanar, object space).
+struct SurfaceMat {
+  bool use = false, hasB = false, multiply = false;
+  std::shared_ptr<const ImageData> img[2];
+  float tint[2][3] = {{1, 1, 1}, {1, 1, 1}};
+  float tiling[2][2] = {{1, 1}, {1, 1}};
+  float mix = 0.5f, roughness = 0.5f, metallic = 0.f;
+};
+
 struct SceneObject {
   uint32_t id = 0;
   DirectX::XMFLOAT3 position{0, 0, 0};  // world space (the document owns local transforms)
@@ -68,6 +82,7 @@ struct SceneObject {
   DirectX::XMFLOAT4 rotation{0, 0, 0, 1};  // world-space unit quaternion (x, y, z, w)
   Shape shape = Shape::Box;
   std::shared_ptr<const MeshData> mesh;  // Shape::Mesh; `size` is then the node scale (geometry multiplier)
+  SurfaceMat mat;                         // node-graph material; when !mat.use the plain colour / authored mesh colours apply
 };
 
 struct GizmoResult {
@@ -230,6 +245,20 @@ class Renderer {
   };
   std::map<const MeshData*, GpuMesh> gpuMeshes_;
   GpuMesh* EnsureMesh(const std::shared_ptr<const MeshData>& m);
+
+  // images: one shader-visible SRV heap (slot 0 = 1x1 white), textures with a CPU-built mip chain, uploaded while recording
+  static constexpr uint32_t kSrvCapacity = 256;
+  struct GpuImage {
+    ComPtr<ID3D12Resource> tex;
+    uint32_t slot = 0;
+    std::shared_ptr<const ImageData> keep;
+  };
+  ComPtr<ID3D12DescriptorHeap> srvHeap_;
+  uint32_t srvInc_ = 0, nextSrv_ = 0;
+  std::map<const ImageData*, GpuImage> images_;
+  std::vector<ComPtr<ID3D12Resource>> uploads_[kFrames];  // freed once the frame that used them has completed
+  std::shared_ptr<const ImageData> white_;
+  uint32_t EnsureImage(ID3D12GraphicsCommandList* cl, const std::shared_ptr<const ImageData>& img);
 
   void Ray(float px, float py, DirectX::XMVECTOR* o, DirectX::XMVECTOR* d) const;
   float GizmoLength() const;

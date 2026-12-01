@@ -6,8 +6,8 @@ export type WsId = 'home' | 'model' | 'mesh' | 'assembly' | 'materials' | 'simul
 export type Gizmo = 'none' | 'translate' | 'rotate' | 'scale';
 export type Layout = {
   left: {w: number; open: boolean; tab: 'scene' | 'features'};
-  right: {w: number; open: boolean; tab: 'inspector' | 'joint' | 'material'};
-  bottom: {h: number; open: boolean; tab: 'timeline' | 'console' | 'diagnostics' | 'jobs' | 'assets'};
+  right: {w: number; open: boolean; tab: 'inspector' | 'features' | 'joint' | 'material'};
+  bottom: {h: number; open: boolean; tab: 'timeline' | 'console' | 'diagnostics' | 'jobs' | 'assets' | 'nodes'};
 };
 export type LogEntry = {t: number; text: string; level: 'info' | 'warn' | 'error'};
 export type Job = {id: number; name: string; state: 'running' | 'done' | 'failed'; started: number; ms: number; detail?: string};
@@ -46,4 +46,5 @@ export const REASON = {
   select: 'Select an object first.',
   cad: 'This build has no CAD kernel.',
   wire: 'Wireframe shading is not implemented.',
+  paint: 'Painting directly on a model is not implemented yet. Colour and texture are set in the Material tab.',
 };

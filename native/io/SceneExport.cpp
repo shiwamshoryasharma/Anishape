@@ -411,7 +411,7 @@ bool ExportUsda(const Document& d, const ExportOptions& o, const fs::path& file,
   }
   std::string usd, mats;
   usd.reserve(1 << 20);
-  usd += "#usda 1.0\n(\n    defaultPrim = \"Anishape\"\n    doc = \"Exported by Anishape. Z up, metres. Joint data is kept as custom attributes (not UsdPhysics joints).\"\n    metersPerUnit = 1\n    upAxis = \"Z\"\n)\n\n";
+  usd += "#usda 1.0\n(\n    defaultPrim = \"Anishape\"\n    doc = \"Exported by Anishape. Z up, metres. Joints are UsdPhysics joints plus anishape:joint attributes for an exact round trip.\"\n    metersPerUnit = 1\n    upAxis = \"Z\"\n)\n\n";
   usd += "def Xform \"Anishape\"\n{\n";
   std::map<std::string, int> matIds;
   auto matPath = [&](const core::MeshMaterial& m, const Vec3& tint) {
@@ -428,18 +428,79 @@ bool ExportUsda(const Document& d, const ExportOptions& o, const fs::path& file,
     }
     return "</Anishape/Materials/mat_" + std::to_string(it->second) + ">";
   };
-  std::function<void(int, int)> emit = [&](int i, int depth) {
+  // UsdPhysics (what Isaac Sim reads): link frames are rigid bodies (a body nested in another body resets its transform stack and carries
+  // its world pose, as PhysX requires), every joint becomes a Physics*Joint prim with body0 / body1 and joint frames, the base link is
+  // the articulation root. Mass, inertia and collision shapes are NOT authored (the document does not store them).
+  std::vector<char> isBody(g.nodes.size(), 0), isArtRoot(g.nodes.size(), 0);
+  bool anyJoint = false;
+  for (size_t i = 0; i < g.nodes.size(); ++i) {
+    if (g.nodes[i]->joint.empty()) continue;
+    anyJoint = true;
+    isBody[i] = 1;
+    auto it = g.index.find(g.nodes[i]->parent);
+    if (it != g.index.end()) isBody[(size_t)it->second] = 1;
+  }
+  for (size_t i = 0; i < g.nodes.size(); ++i) {
+    if (!isBody[i] || !g.nodes[i]->joint.empty()) continue;
+    bool bodyAbove = false;
+    for (auto it = g.index.find(g.nodes[i]->parent); it != g.index.end(); it = g.index.find(g.nodes[(size_t)it->second]->parent)) bodyAbove = bodyAbove || isBody[(size_t)it->second];
+    isArtRoot[i] = !bodyAbove;
+  }
+  std::vector<std::string> usdPath(g.nodes.size());
+  std::function<void(int, int, const std::string&, bool)> emit = [&](int i, int depth, const std::string& parentPath, bool bodyAbove) {
     const Node& n = *g.nodes[(size_t)i];
     const std::string pad((size_t)(depth + 1) * 4, ' ');
     const Transform p = LocalPose(d, g, n);
     std::set<std::string> used;
     auto uniq = [&](std::string s) { std::string r = s; for (int k = 2; used.count(r); ++k) r = s + "_" + std::to_string(k); used.insert(r); return r; };
-    usd += pad + "def Xform \"" + SafeName(n.name) + "_" + std::to_string(i) + "\"\n" + pad + "{\n";
+    const std::string primName = SafeName(n.name) + "_" + std::to_string(i);
+    const std::string path = parentPath + "/" + primName;
+    usdPath[(size_t)i] = path;
+    const bool resetStack = isBody[(size_t)i] && bodyAbove;
+    const Transform xf = resetStack ? d.WorldOf(n.id) : p;
+    usd += pad + "def Xform \"" + primName + "\"";
+    if (isBody[(size_t)i]) usd += " (\n" + pad + "    prepend apiSchemas = [\"PhysicsRigidBodyAPI\"" + (isArtRoot[(size_t)i] ? ", \"PhysicsArticulationRootAPI\"" : "") + "]\n" + pad + ")";
+    usd += "\n" + pad + "{\n";
     usd += pad + "    custom string anishape:name = '" + [&] { std::string s; for (char c : n.name) { if (c == '\'' || c == '\\') s += '\\'; s += c; } return s; }() + "'\n";
-    usd += pad + "    double3 xformOp:translate = (" + F(p.t.x) + ", " + F(p.t.y) + ", " + F(p.t.z) + ")\n";
-    usd += pad + "    quatf xformOp:orient = (" + F(p.q.w) + ", " + F(p.q.x) + ", " + F(p.q.y) + ", " + F(p.q.z) + ")\n";
-    usd += pad + "    uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:orient\"]\n";
+    usd += pad + "    double3 xformOp:translate = (" + F(xf.t.x) + ", " + F(xf.t.y) + ", " + F(xf.t.z) + ")\n";
+    usd += pad + "    quatf xformOp:orient = (" + F(xf.q.w) + ", " + F(xf.q.x) + ", " + F(xf.q.y) + ", " + F(xf.q.z) + ")\n";
+    usd += pad + std::string("    uniform token[] xformOpOrder = [") + (resetStack ? "\"!resetXformStack!\", " : "") + "\"xformOp:translate\", \"xformOp:orient\"]\n";
     if (!n.joint.empty()) usd += pad + "    custom string anishape:joint = '" + n.joint + "'\n";
+    if (!n.joint.empty()) {
+      std::string perr;
+      const Json jj = Json::Parse(n.joint, &perr);
+      auto pit = g.index.find(n.parent);
+      if (perr.empty() && pit != g.index.end() && !usdPath[(size_t)pit->second].empty()) {
+        const std::string type = jj["type"].AsString();
+        const char* jt = type == "revolute" || type == "continuous" ? "PhysicsRevoluteJoint" : type == "prismatic" ? "PhysicsPrismaticJoint" : "PhysicsFixedJoint";
+        const auto& ax = jj["axis"].AsArray();
+        Vec3 a{ax.size() > 2 ? ax[0].AsNumber() : 1, ax.size() > 2 ? ax[1].AsNumber() : 0, ax.size() > 2 ? ax[2].AsNumber() : 0};
+        const double al = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+        if (al > 1e-12) { a.x /= al; a.y /= al; a.z /= al; } else a = {1, 0, 0};
+        Quat R;  // takes the physics axis (X) onto the joint axis
+        if (a.x < -0.999999) R = Quat{0, 0, 1, 0};
+        else R = core::Normalized(Quat{0, -a.z, a.y, 1 + a.x});
+        const bool moving = std::string(jt) != "PhysicsFixedJoint";
+        if (!moving) R = Quat{};
+        const auto& oq = jj["origin"]["q"].AsArray();
+        const auto& ot = jj["origin"]["t"].AsArray();
+        const Quat origin = oq.size() == 4 ? core::Normalized(Quat{oq[0].AsNumber(), oq[1].AsNumber(), oq[2].AsNumber(), oq[3].AsNumber()}) : p.q;
+        const Vec3 originT = ot.size() == 3 ? Vec3{ot[0].AsNumber(), ot[1].AsNumber(), ot[2].AsNumber()} : p.t;
+        const Quat r0 = core::Mul(origin, R);
+        const std::string jp = pad + "    ";
+        usd += jp + "def " + jt + " \"" + uniq("joint_" + SafeName(n.name)) + "\"\n" + jp + "{\n";
+        usd += jp + "    rel physics:body0 = <" + usdPath[(size_t)pit->second] + ">\n" + jp + "    rel physics:body1 = <" + path + ">\n";
+        usd += jp + "    point3f physics:localPos0 = (" + F(originT.x) + ", " + F(originT.y) + ", " + F(originT.z) + ")\n" + jp + "    point3f physics:localPos1 = (0, 0, 0)\n";
+        usd += jp + "    quatf physics:localRot0 = (" + F(r0.w) + ", " + F(r0.x) + ", " + F(r0.y) + ", " + F(r0.z) + ")\n";
+        usd += jp + "    quatf physics:localRot1 = (" + F(R.w) + ", " + F(R.x) + ", " + F(R.y) + ", " + F(R.z) + ")\n";
+        if (moving) usd += jp + "    uniform token physics:axis = \"X\"\n";
+        if (moving && jj["limited"].AsBool()) {
+          const double k = type == "prismatic" ? 1.0 : 180.0 / 3.14159265358979323846;  // revolute limits are degrees in UsdPhysics
+          usd += jp + "    float physics:lowerLimit = " + F(jj["lower"].AsNumber() * k) + "\n" + jp + "    float physics:upperLimit = " + F(jj["upper"].AsNumber() * k) + "\n";
+        }
+        usd += jp + "}\n";
+      }
+    }
     if (!n.visible) usd += pad + "    token visibility = \"invisible\"\n";
     const Geo ge = GeoOf(d, n);
     if (ge.a) {
@@ -483,15 +544,16 @@ bool ExportUsda(const Document& d, const ExportOptions& o, const fs::path& file,
       st->geometries++;
       st->triangles += ge.a->TriangleCount();
     }
-    for (int k : kids[(size_t)i]) emit(k, depth + 1);
+    for (int k : kids[(size_t)i]) emit(k, depth + 1, path, bodyAbove || isBody[(size_t)i]);
     usd += pad + "}\n";
   };
-  for (int r : roots) emit(r, 0);
+  for (int r : roots) emit(r, 0, "/Anishape", false);
   usd += "    def Scope \"Materials\"\n    {\n" + mats + "    }\n}\n";
   if (!WriteText(file, usd, err)) return false;
   st->nodes = g.nodes.size();
   st->files = {FileName(file)};
-  st->warnings.push_back("written as ASCII USD (.usda); joints are stored as custom 'anishape:joint' attributes, not as UsdPhysics joints; not validated with Pixar's USD tools");
+  st->warnings.push_back(anyJoint ? "written as ASCII USD (.usda) with UsdPhysics rigid bodies, joints and an articulation root (the layout Isaac Sim reads); mass, inertia and collision shapes are not authored; not validated with Pixar's USD tools"
+                                   : "written as ASCII USD (.usda); not validated with Pixar's USD tools");
   return true;
 }
 

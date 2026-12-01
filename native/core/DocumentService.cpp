@@ -3,11 +3,16 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <set>
 
 #include "../io/MeshImport.h"
 #include "../io/SceneExport.h"
 #include "../io/UrdfImport.h"
+#include "Material.h"
+#include "Sha256.h"
+#include "../io/UsdImport.h"
 
 namespace anishape::core {
 
@@ -29,6 +34,9 @@ struct DocumentService::Ctx {
   bool exportRan = false, exportOk = false;  // scene.export: written from a snapshot BEFORE the document lock is taken
   std::string exportErr;
   Json exportJson;
+  std::vector<uint8_t> imageBytes;  // image.import: read and validated BEFORE the document lock is taken
+  std::string imageName;
+  uint32_t imageW = 0, imageH = 0;
   CadOutcome cad;  // geometry.*: built BEFORE the document lock is taken
   bool cadRan = false;
 };
@@ -246,6 +254,22 @@ Response DocumentService::Execute(const Request& r) {
       c.exportJson = Json::MakeObject().Set("format", format).Set("files", std::move(files)).Set("nodes", (uint64_t)st.nodes).Set("geometries", (uint64_t)st.geometries).Set("triangles", (uint64_t)st.triangles).Set("warnings", std::move(warns));
     }
   }
+  if (r.type == "image.import") {  // a picture for materials: bounded read + decode check outside the lock
+    const std::string f8 = r.payload["path"].AsString();
+    const std::filesystem::path fp{std::u8string(f8.begin(), f8.end())};
+    std::error_code fec;
+    if (f8.empty()) c.stageErr = "path is required";
+    else if (!imageProbe) { c.stageErr = "this build cannot read images"; c.stageCode = "UNSUPPORTED"; }
+    else if (!std::filesystem::is_regular_file(fp, fec)) c.stageErr = "the image file was not found";
+    else if (std::filesystem::file_size(fp, fec) > (64ull << 20)) c.stageErr = "the image is larger than 64 MiB";
+    else {
+      std::ifstream in(fp, std::ios::binary);
+      c.imageBytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+      if (c.imageBytes.empty()) c.stageErr = "the image file is empty or unreadable";
+      else if (!imageProbe(c.imageBytes, &c.imageW, &c.imageH, &c.stageErr)) { c.imageBytes.clear(); if (c.stageErr.empty()) c.stageErr = "not a readable image"; }
+      else { const auto n8 = fp.filename().u8string(); c.imageName = std::string(n8.begin(), n8.end()).substr(0, 120); }
+    }
+  }
   if (r.type == "robot.import") {  // URDF: parse, validate, resolve and decode every mesh outside the document lock
     auto sr = std::make_shared<io::StagedRobot>();
     io::UrdfOptions uo;
@@ -253,6 +277,12 @@ Response DocumentService::Execute(const Request& r) {
     for (const auto& [k, v] : r.payload["packageRoots"].AsObject()) if (v.IsString()) uo.packageRoots[k] = std::filesystem::path(std::u8string(v.AsString().begin(), v.AsString().end()));
     const std::string f8 = r.payload["path"].AsString();
     if (f8.empty()) c.stageErr = "path is required";
+    else if (io::IsUsdExtension(std::filesystem::path(std::u8string(f8.begin(), f8.end())))) {  // USD stage: same staged merge as a URDF
+      io::UsdOptions uso;
+      uso.allowAbsolute = uo.allowAbsolute;
+      if (!io::ImportUsdFile(std::filesystem::path(std::u8string(f8.begin(), f8.end())), uso, sr.get(), &c.stageErr)) c.stageCode = "IMPORT_FAILED";
+      else c.robot = std::move(sr);
+    }
     else if (!io::ImportUrdfFile(std::filesystem::path(std::u8string(f8.begin(), f8.end())), uo, sr.get(), &c.stageErr)) c.stageCode = "IMPORT_FAILED";
     else c.robot = std::move(sr);
   }
@@ -365,6 +395,9 @@ bool DocumentService::Dispatch(const Request& r, Ctx& c, Response&) {
                       .Set("boundsMax", Json(Json::Array{a.boundsMax[0], a.boundsMax[1], a.boundsMax[2]})));
     }
     d.Set("assets", std::move(assets));
+    Json imgs = Json::MakeArray();
+    for (const auto& [id, im] : doc_.images) imgs.Push(Json::MakeObject().Set("id", id).Set("name", im->name).Set("width", (uint64_t)im->width).Set("height", (uint64_t)im->height));
+    d.Set("images", std::move(imgs));
     c.result = std::move(d);
     return true;
   }
@@ -630,6 +663,21 @@ bool DocumentService::Dispatch(const Request& r, Ctx& c, Response&) {
     selection_ = {n.id};
     return true;
   }
+  if (t == "image.import") {
+    if (c.imageBytes.empty()) return err("IMPORT_FAILED", c.stageErr.empty() ? "image import failed" : c.stageErr);
+    auto img = std::make_shared<ImageAsset>();
+    img->id = Sha256::Hex(c.imageBytes.data(), c.imageBytes.size());
+    img->name = c.imageName;
+    img->bytes = std::move(c.imageBytes);
+    img->width = c.imageW;
+    img->height = c.imageH;
+    const std::string id = img->id;
+    const auto w = img->width, h = img->height;
+    doc_.images.emplace(id, std::move(img));  // content-addressed: importing the same picture twice is one asset; assets are not history
+    Publish();
+    c.result = Json::MakeObject().Set("id", id).Set("name", c.imageName).Set("width", (uint64_t)w).Set("height", (uint64_t)h);
+    return true;
+  }
   if (t == "scene.node.transform" || t == "scene.node.rename" || t == "scene.node.material" || t == "scene.node.visibility") {
     Node* n = nullptr;
     if (!needNode(p["id"].AsString(), &n)) return false;
@@ -655,6 +703,15 @@ bool DocumentService::Dispatch(const Request& r, Ctx& c, Response&) {
       n->visible = p["visible"].AsBool();
       c.label = (n->visible ? "Show " : "Hide ") + n->name;
     } else {
+      if (p.Has("graph")) {  // node-graph material: validated and compiled here, so a graph the renderer cannot show is refused with the node's name
+        if (p["graph"].IsNull()) n->material.clear();
+        else {
+          MaterialDiag md;
+          if (!p["graph"].IsObject() || !CompileMaterialGraph(p["graph"], [&](const std::string& id) { return doc_.images.count(id) != 0; }, nullptr, &md))
+            return err("VALIDATION_ERROR", p["graph"].IsObject() ? md.message : "graph must be an object or null", Json::MakeObject().Set("entity", md.entity));
+          n->material = p["graph"].Dump();
+        }
+      }
       if (p.Has("color") && !ReadV3(p["color"], &n->color)) return err("VALIDATION_ERROR", "color must be 3 numbers in 0..1");
       if (p.Has("roughness")) n->roughness = p["roughness"].AsNumber(-1);
       if (p.Has("metallic")) n->metallic = p["metallic"].AsNumber(-1);

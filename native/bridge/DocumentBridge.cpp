@@ -13,6 +13,8 @@
 #include <thread>
 
 #include "../persistence/Project.h"
+#include "ImageDecode.h"
+#include "SceneBuild.h"
 
 #pragma comment(lib, "ole32.lib")
 
@@ -55,6 +57,8 @@ static void InstallCadHooks(core::DocumentService& d) {
 core::DocumentService& Doc() {
   static core::DocumentService d;
   static const bool hooked = [] {
+    d.imageProbe = [](const std::vector<uint8_t>& b, uint32_t* w, uint32_t* h, std::string* e) { return ProbeImage(b, w, h, e); };
+    SetImageDecoder([](const core::ImageAsset& a) -> std::shared_ptr<const render::ImageData> { return DecodeImage(a.bytes); });
 #ifdef ANISHAPE_CAD
     InstallCadHooks(d);
 #endif
@@ -104,7 +108,7 @@ std::string PickPath(bool save, const std::string& suggested, int kind = 0) {
         dlg->GetOptions(&opts);
         dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | (save ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST));
         COMDLG_FILTERSPEC projectSpec[] = {{L"Anishape project (*.anishape)", L"*.anishape"}};
-        COMDLG_FILTERSPEC meshSpec[] = {{L"3D models and robots (*.stl;*.obj;*.gltf;*.glb;*.dae;*.step;*.stp;*.urdf)", L"*.stl;*.obj;*.gltf;*.glb;*.dae;*.step;*.stp;*.urdf"}, {L"All files", L"*.*"}};
+        COMDLG_FILTERSPEC meshSpec[] = {{L"3D models, robots and USD (*.stl;*.obj;*.gltf;*.glb;*.dae;*.step;*.stp;*.urdf;*.usda;*.usd;*.usdz)", L"*.stl;*.obj;*.gltf;*.glb;*.dae;*.step;*.stp;*.urdf;*.usda;*.usd;*.usdz"}, {L"All files", L"*.*"}};
         COMDLG_FILTERSPEC stepSpec[] = {{L"STEP (*.step)", L"*.step;*.stp"}};
         COMDLG_FILTERSPEC stlSpec[] = {{L"STL (*.stl)", L"*.stl"}};
         if (kind == 1) dlg->SetFileTypes(2, meshSpec);
@@ -116,6 +120,7 @@ std::string PickPath(bool save, const std::string& suggested, int kind = 0) {
           dlg->SetDefaultExtension(L"usda");
         }
         else if (kind == 5) { COMDLG_FILTERSPEC s5[] = {{L"URDF robot (*.urdf)", L"*.urdf"}}; dlg->SetFileTypes(1, s5); dlg->SetDefaultExtension(L"urdf"); }
+        else if (kind == 8) { COMDLG_FILTERSPEC s8[] = {{L"Pictures (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff)", L"*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff"}, {L"All files", L"*.*"}}; dlg->SetFileTypes(2, s8); }
         else if (kind == 7) { COMDLG_FILTERSPEC s7[] = {{L"SVG drawing (*.svg)", L"*.svg"}, {L"DXF drawing (*.dxf)", L"*.dxf"}}; dlg->SetFileTypes(2, s7); dlg->SetDefaultExtension(L"svg"); }
         else if (kind == 6) { COMDLG_FILTERSPEC s6[] = {{L"USD (*.usda)", L"*.usda;*.usd"}}; dlg->SetFileTypes(1, s6); dlg->SetDefaultExtension(L"usda"); }
         else { dlg->SetFileTypes(1, projectSpec); dlg->SetDefaultExtension(L"anishape"); }
@@ -145,6 +150,11 @@ std::string CurrentProjectPath() { std::lock_guard l(g_pathMu); return g_path; }
 
 std::string PickExportFile(int kind, const std::string& suggested) {
   const std::string p = PickPath(true, suggested, kind);
+  return p.empty() ? Fail("cancelled", true) : Ok(Json::MakeObject().Set("path", p));
+}
+
+std::string PickImageFile() {
+  const std::string p = PickPath(false, "", 8);
   return p.empty() ? Fail("cancelled", true) : Ok(Json::MakeObject().Set("path", p));
 }
 

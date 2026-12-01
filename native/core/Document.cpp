@@ -1,4 +1,5 @@
 #include "Document.h"
+#include "Material.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -154,6 +155,13 @@ bool Document::Validate(std::string* err) const {
       std::string perr;
       if (n.feature.empty() || n.feature.size() > (1u << 20) || !Json::Parse(n.feature, &perr).IsObject() || !perr.empty()) return fail("part " + n.name + " has no valid feature");
     } else if (!n.feature.empty()) return fail("only part nodes may carry a feature (" + n.name + ")");
+    if (!n.material.empty()) {
+      std::string perr;
+      MaterialDiag md;
+      const Json g = n.material.size() > (1u << 18) ? Json() : Json::Parse(n.material, &perr);
+      if (!g.IsObject() || !perr.empty()) return fail("node " + n.name + " has an invalid material graph");
+      if (!CompileMaterialGraph(g, nullptr, nullptr, &md)) return fail("material of " + n.name + ": " + md.message + " (" + md.entity + ")");
+    }
   }
   for (const auto& n : nodes) {
     if (n.parent.empty()) continue;
@@ -184,6 +192,7 @@ Json Document::ToJson() const {
     if (!n.joint.empty()) { std::string e; o.Set("joint", Json::Parse(n.joint, &e)); }
     if (n.kind == Kind::Mesh || n.kind == Kind::Part) o.Set("asset", n.asset);
     if (n.kind == Kind::Part) { std::string e; o.Set("feature", Json::Parse(n.feature, &e)); }
+    if (!n.material.empty()) { std::string e; o.Set("material", Json::Parse(n.material, &e)); }
     arr.Push(std::move(o));
   }
   d.Set("nodes", std::move(arr));
@@ -199,11 +208,13 @@ static bool ReadVec(const Json& j, size_t n, double* out) {
   return true;
 }
 
-bool Document::FromJson(const Json& j, Document* out, std::string* err, const std::map<std::string, std::shared_ptr<const MeshAsset>>* assets) {
+bool Document::FromJson(const Json& j, Document* out, std::string* err, const std::map<std::string, std::shared_ptr<const MeshAsset>>* assets,
+                        const std::map<std::string, std::shared_ptr<const ImageAsset>>* images) {
   auto fail = [&](const std::string& m) { if (err) *err = m; return false; };
   if (!j.IsObject() || !j["nodes"].IsArray() || !j["meta"].IsObject()) return fail("document.json: missing meta/nodes");
   Document d;
   if (assets) d.assets = *assets;
+  if (images) d.images = *images;
   d.meta.projectId = j["meta"]["projectId"].AsString();
   d.meta.name = j["meta"]["name"].AsString();
   for (const auto& e : j["nodes"].AsArray()) {
@@ -229,6 +240,7 @@ bool Document::FromJson(const Json& j, Document* out, std::string* err, const st
     if (e.Has("visible")) { if (!e["visible"].IsBool()) return fail("bad visible flag in " + n.name); n.visible = e["visible"].AsBool(); }
     if (n.kind == Kind::Mesh || n.kind == Kind::Part) n.asset = e["asset"].AsString();
     if (n.kind == Kind::Part) n.feature = e["feature"].Dump();
+    if (e.Has("material")) { if (!e["material"].IsObject()) return fail("bad material in " + n.name); n.material = e["material"].Dump(); }
     d.nodes.push_back(std::move(n));
   }
   if (!d.Validate(err)) return false;
@@ -240,6 +252,16 @@ std::vector<std::string> Document::ReferencedAssets() const {
   std::vector<std::string> ids;
   for (const auto& n : nodes)
     if ((n.kind == Kind::Mesh || n.kind == Kind::Part) && !n.asset.empty() && std::find(ids.begin(), ids.end(), n.asset) == ids.end()) ids.push_back(n.asset);
+  return ids;
+}
+
+std::vector<std::string> Document::ReferencedImages() const {
+  std::vector<std::string> ids;
+  for (const auto& n : nodes) {
+    if (n.material.empty()) continue;
+    std::string e;
+    for (const auto& id : GraphImages(Json::Parse(n.material, &e))) if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+  }
   return ids;
 }
 

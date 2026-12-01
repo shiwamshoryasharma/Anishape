@@ -160,7 +160,7 @@ export default function ViewportLab() {
     const job = startJob(`Import ${name}`);
     let jobOk = false, jobDetail = '';
     try {
-      if (/\.urdf$/i.test(path)) {  // robot: parse, validate, resolve, decode off the UI thread; one undoable command; a failed import creates nothing
+      if (/\.(urdf|usd|usda|usdc|usdz)$/i.test(path)) {  // robot or USD stage: parse, validate, resolve, decode off the UI thread; one undoable command; a failed import creates nothing
         const rr = await importRobot(path, {placement: 'beside'});
         const rep: ImportReport | undefined = rr.ok ? rr.result.report : rr.error?.details?.report;
         if (rep) { setReport(rep); }

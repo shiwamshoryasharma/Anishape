@@ -83,6 +83,8 @@ class DocumentService {
   std::function<bool(const Json& feature, const std::string& path, std::string* err)> cadExportStep;
   std::function<bool(const Json& feature, const std::string& title, const std::string& path, Json* info, std::string* err)> cadExportDrawing;
   std::function<CadOutcome(const std::string& path)> cadImportStep;
+  /// Validates an encoded picture (PNG, JPEG, BMP, ...) and reports its size; installed by the host (Windows Imaging Component), so the core stays platform-free.
+  std::function<bool(const std::vector<uint8_t>& bytes, uint32_t* width, uint32_t* height, std::string* err)> imageProbe;
   size_t maxUndoEntries = 200;
   size_t maxUndoBytes = 32u << 20;
 

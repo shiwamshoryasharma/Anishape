@@ -199,33 +199,7 @@ export function JointPanel({c}: {c: Ctx}) {
   );
 }
 
-export function MaterialPanel({c}: {c: Ctx}) {
-  const sel = c.sel;
-  if (!sel) { return <EmptyState icon={G.color} title="No object selected" body="Select an object to change its colour, roughness and metallic factor." />; }
-  const setColor = (col: [number, number, number]) => c.a.material({color: col});
-  return (
-    <ScrollView contentContainerStyle={{padding: 14, gap: 8}}>
-      <Section title="Colour">
-        <Row gap={6}>{swatches.map((s, i) => (
-          <Pressable key={i} accessibilityRole="button" accessibilityLabel={`Colour ${hex(s)}`} onPress={() => setColor(s)} style={{width: 24, height: 24, borderRadius: 6, backgroundColor: hex(s), borderWidth: 2, borderColor: hex(sel.color) === hex(s) ? '#fff' : 'transparent'}} />))}</Row>
-        <Row>
-          <Text style={{color: T.text2, fontSize: 11.5, width: 38}}>Hex</Text>
-          <TextInput accessibilityLabel="Colour hex" key={sel.id + hex(sel.color)} defaultValue={hex(sel.color)} maxLength={7} autoCapitalize="none"
-            onEndEditing={e => { const m = /^#?([0-9a-f]{6})$/i.exec(e.nativeEvent.text.trim()); if (m) { const v = parseInt(m[1], 16); setColor([(v >> 16 & 255) / 255, (v >> 8 & 255) / 255, (v & 255) / 255]); } }} style={[input, {flex: 1}]} />
-        </Row>
-      </Section>
-      <Section title="Surface">
-        <Row>
-          <Num group="Roughness" label="Ro" value={sel.roughness} onCommit={v => c.a.material({roughness: Math.min(1, Math.max(0, v))})} />
-          <Num group="Metallic" label="Me" value={sel.metallic} onCommit={v => c.a.material({metallic: Math.min(1, Math.max(0, v))})} />
-        </Row>
-      </Section>
-      <Section title="Textures">
-        <Text style={{color: T.orange, fontSize: 11.5}}>{REASON.texture}</Text>
-      </Section>
-    </ScrollView>
-  );
-}
+export {MaterialPanel} from './material';
 
 // ---------------------------------------------------------------- bottom dock panels
 const fmtTime = (t: number) => new Date(t).toTimeString().slice(0, 8);

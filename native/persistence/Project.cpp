@@ -7,6 +7,7 @@
 #include <random>
 
 #include "Archive.h"
+#include "../core/Sha256.h"
 
 namespace fs = std::filesystem;
 
@@ -19,7 +20,7 @@ static std::vector<uint8_t> Bytes(const std::string& s) { return std::vector<uin
 
 std::vector<uint8_t> SerializeProject(const Document& doc) {
   Json manifest = Json::MakeObject();
-  manifest.Set("format", "anishape").Set("schemaVersion", kSchemaVersion).Set("appVersion", "0.1.0-alpha.4");
+  manifest.Set("format", "anishape").Set("schemaVersion", kSchemaVersion).Set("appVersion", "0.1.0-alpha.5");
   Json assetList = Json::MakeArray();
   std::vector<ArchiveEntry> entries;
   for (const auto& id : doc.ReferencedAssets()) {
@@ -27,6 +28,14 @@ std::vector<uint8_t> SerializeProject(const Document& doc) {
     assetList.Push(Json::MakeObject().Set("id", id).Set("path", "assets/" + id + ".mesh").Set("kind", "mesh").Set("bytes", (uint64_t)bytes.size()));
     entries.push_back({"assets/" + id + ".mesh", bytes});
   }
+  Json imageList = Json::MakeArray();
+  for (const auto& id : doc.ReferencedImages()) {
+    auto it = doc.images.find(id);
+    if (it == doc.images.end()) continue;  // a graph may name an image that is gone; the graph still loads and says so when it is used
+    imageList.Push(Json::MakeObject().Set("id", id).Set("path", "assets/" + id + ".img").Set("name", it->second->name).Set("width", (uint64_t)it->second->width).Set("height", (uint64_t)it->second->height).Set("bytes", (uint64_t)it->second->bytes.size()));
+    entries.push_back({"assets/" + id + ".img", it->second->bytes});
+  }
+  manifest.Set("images", std::move(imageList));
   manifest.Set("projectId", doc.meta.projectId).Set("name", doc.meta.name).Set("document", "document.json").Set("assets", std::move(assetList));
   manifest.Set("units", Json::MakeObject().Set("length", "m").Set("angle", "rad").Set("mass", "kg").Set("up", "Z").Set("handedness", "right"));
   entries.insert(entries.begin(), {{"manifest.json", Bytes(manifest.Dump())}, {"document.json", Bytes(doc.ToJson().Dump())}});
@@ -66,8 +75,24 @@ bool OpenProjectBytes(const std::vector<uint8_t>& bytes, Document* out, std::str
     if (mesh->id != id) return fail("asset " + id + " does not match its content hash (corrupt or tampered)");
     assets.emplace(id, std::move(mesh));
   }
+  std::map<std::string, std::shared_ptr<const core::ImageAsset>> images;
+  for (const Json& a : m["images"].AsArray()) {
+    const std::string id = a["id"].AsString(), path = a["path"].AsString();
+    if (id.size() != 64 || path != "assets/" + id + ".img" || id.find_first_not_of("0123456789abcdef") != std::string::npos) return fail("manifest lists an invalid image entry");
+    const ArchiveEntry* ae = nullptr;
+    for (auto& e : entries) if (e.name == path) ae = &e;
+    if (!ae) return fail("image " + id + " is listed in the manifest but missing from the archive");
+    if (core::Sha256::Hex(ae->data.data(), ae->data.size()) != id) return fail("image " + id + " does not match its content hash (corrupt or tampered)");
+    auto img = std::make_shared<core::ImageAsset>();
+    img->id = id;
+    img->name = a["name"].AsString().substr(0, 120);
+    img->bytes = ae->data;
+    img->width = (uint32_t)a["width"].AsNumber();
+    img->height = (uint32_t)a["height"].AsNumber();
+    images.emplace(id, std::move(img));
+  }
   Document doc;
-  if (!Document::FromJson(d, &doc, &perr, &assets)) return fail("document.json: " + perr);
+  if (!Document::FromJson(d, &doc, &perr, &assets, &images)) return fail("document.json: " + perr);
   if (m["projectId"].AsString() != doc.meta.projectId) return fail("manifest.projectId does not match the document");
   *out = std::move(doc);
   return true;

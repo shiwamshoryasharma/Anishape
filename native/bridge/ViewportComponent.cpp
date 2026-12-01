@@ -658,6 +658,10 @@ struct AnishapeEngineModule {
     std::thread([p = std::move(p), path, saveAs]() mutable { p.Resolve(ProjectSave(path, saveAs)); }).detach();
   }
 
+  REACT_METHOD(PickImageFileM, L"pickImageFile")
+  void PickImageFileM(rn::ReactPromise<std::string>&& p) noexcept {
+    std::thread([p = std::move(p)]() mutable { p.Resolve(PickImageFile()); }).detach();  // shows a dialog
+  }
   REACT_METHOD(PickMeshFileM, L"pickMeshFile")
   void PickMeshFileM(rn::ReactPromise<std::string>&& p) noexcept {
     std::thread([p = std::move(p)]() mutable { p.Resolve(PickMeshFile()); }).detach();  // shows a dialog

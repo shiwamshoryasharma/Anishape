@@ -12,6 +12,7 @@ type Raw = {
   projectOpen(path: string): Promise<string>;
   projectSave(path: string, saveAs: boolean): Promise<string>;
   pickMeshFile(): Promise<string>;
+  pickImageFile(): Promise<string>;
   pickExportFile(kind: number, suggested: string): Promise<string>;
   cadAvailable(): Promise<boolean>;
   autosaveNow(): Promise<string>;
@@ -71,6 +72,7 @@ export type DocNode = {
   id: string; name: string; parent: string | null; kind: 'box' | 'cylinder' | 'sphere' | 'frame' | 'mesh' | 'part'; asset?: string; feature?: Feature;
   translation: V3; rotation: [number, number, number, number]; scale: V3; color: V3; roughness: number; metallic: number;
   visible?: boolean;  // absent = visible
+  material?: MaterialGraph;  // node-graph material (native/core/Material.h); absent = plain colour / authored mesh colours
   joint?: Joint;      // robot link frames: the joint that attaches the link to its parent
 };
 /** Parametric part (see native/cad/Cad.h). Lengths in metres, angles in degrees. A bare extrude is the one-feature special case of a part. */
@@ -102,9 +104,21 @@ export type ImportReport = {
   counts: {links: number; joints: number; visuals: number; collisions: number; decodedMeshes: number; missingMeshes: number}; diagnostics: ImportDiagnostic[];
 };
 
+/** Material graph: inputs are node ids (edges); scalar inputs may also be plain numbers. x / y are the editor positions. */
+export type GraphNode =
+  | {id: string; type: 'color'; rgb: [number, number, number]; x: number; y: number}
+  | {id: string; type: 'image'; image: string; tiling: [number, number]; x: number; y: number}
+  | {id: string; type: 'value'; v: number; x: number; y: number}
+  | {id: string; type: 'multiply'; a: string | null; b: string | null; x: number; y: number}
+  | {id: string; type: 'mix'; a: string | null; b: string | null; factor: string | number | null; x: number; y: number}
+  | {id: string; type: 'output'; baseColor: string | null; roughness: string | number | null; metallic: string | number | null; x: number; y: number};
+export type MaterialGraph = {nodes: GraphNode[]};
+export type ImageInfo = {id: string; name: string; width: number; height: number};
+
 export type DocState = {
   meta: {projectId: string; name: string}; nodes: DocNode[]; revision: number; dirty: boolean;
   undoDepth: number; redoDepth: number; selection: string[]; path: string;
+  images?: ImageInfo[];
   assets?: {id: string; name: string; format: string; file: string; triangles: number; vertices: number; materials: number; boundsMin: V3; boundsMax: V3}[];
 };
 export type DocResponse = {
@@ -169,6 +183,7 @@ export const projectSave = async (path = '', saveAs = false): Promise<ProjectRes
 export const cadAvailable = async (): Promise<boolean> => (raw ? raw.cadAvailable() : false);
 export const pickExportFile = async (kind: 2 | 3 | 7, suggested: string): Promise<ProjectResult> => JSON.parse(await raw!.pickExportFile(kind, suggested));
 export const pickMeshFile = async (): Promise<ProjectResult> => JSON.parse(await raw!.pickMeshFile());
+export const pickImageFile = async (): Promise<ProjectResult> => JSON.parse(await raw!.pickImageFile());
 export const autosaveNow = async (): Promise<ProjectResult> => JSON.parse(await raw!.autosaveNow());
 export type RecoveryItem = {file: string; projectId: string; name: string};
 export const recoveryList = async (): Promise<RecoveryItem[]> => JSON.parse(await raw!.recoveryList()).items ?? [];

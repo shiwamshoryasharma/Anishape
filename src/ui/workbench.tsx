@@ -4,8 +4,9 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {Pressable, ScrollView, Text, View} from 'react-native';
 import AnishapeViewport from '../native/AnishapeViewportNativeComponent';
+import {NodeEditorPanel} from './material';
 import {AssetsPanel, ConsolePanel, DiagnosticsPanel, FeaturesPanel, HomePanel, Inspector, JobsPanel, JointPanel, MaterialPanel, SceneOutliner, TimelinePanel} from './panels';
-import {Btn, Ico, MenuItem, MenuPopover, PanelBoundary, PanelTab, Pill, SearchField, Splitter, TBtn, VSep, focusViewport} from './kit';
+import {Btn, Ico, MenuItem, MenuPopover, PanelBoundary, PanelTab, Pill, SearchField, ShapeIcon, Splitter, TBtn, Tip, VSep, focusViewport} from './kit';
 import {G, T} from './tokens';
 import {Ctx, Layout, REASON, SNAPS, WsId} from './types';
 
@@ -17,12 +18,14 @@ export const WORKSPACES: {id: WsId; title: string; icon: string}[] = [
   {id: 'robot', title: 'Robot', icon: G.link}, {id: 'materials', title: 'Materials', icon: G.color}, {id: 'simulate', title: 'Simulate', icon: G.play}, {id: 'script', title: 'Script', icon: G.code},
 ];
 const mk = (leftOpen: boolean, rightOpen: boolean, bottomOpen: boolean, h: number, tab: Layout['bottom']['tab'], rtab: Layout['right']['tab'] = 'inspector'): Layout => ({
-  left: {w: 220, open: leftOpen, tab: 'scene'}, right: {w: 280, open: rightOpen, tab: rtab}, bottom: {h, open: bottomOpen, tab},
+  left: {w: 220, open: leftOpen, tab: 'scene'}, right: {w: 300, open: rightOpen, tab: rtab}, bottom: {h, open: bottomOpen, tab},
 });
 export const defaultLayouts = (): Record<WsId, Layout> => ({
-  home: mk(false, false, false, 96, 'console'), model: mk(true, true, false, 120, 'console'), mesh: mk(true, true, false, 120, 'assets'), assembly: mk(true, true, true, 180, 'timeline'),
+  home: mk(false, false, false, 96, 'console'), model: mk(true, true, false, 150, 'console'), mesh: mk(true, true, false, 120, 'assets'), assembly: mk(true, true, true, 180, 'timeline'),
   robot: mk(true, true, true, 160, 'diagnostics', 'joint'), materials: mk(true, true, false, 120, 'assets', 'material'), simulate: mk(true, true, true, 180, 'timeline'), script: mk(true, true, true, 160, 'console'),
 });
+/** There is ONE studio: modelling, CAD, robots and surfacing share one viewport. The layout map keeps its shape but only this key is used. */
+const WS: WsId = 'model';
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
 type Cmd = {id: string; label: string; title: string; tip: string; icon?: string; shape?: string; hint?: string; run: (e?: any) => void; off?: string; active?: boolean; text?: string};
@@ -84,7 +87,9 @@ function makeCommands(c: Ctx, openMenu: (id: string, e: any) => void): Record<st
     mkc('sim.step', 'Step', 'Step', 'Advance one step', {icon: G.step, run: () => {}, off: REASON.sim}),
     mkc('sim.reset', 'Reset', 'Reset', 'Restore the authored pose', {icon: G.refresh, run: () => {}, off: REASON.sim}),
     mkc('script.run', 'Run script', 'Run script', 'Run a script', {icon: G.play, run: () => {}, off: REASON.script}),
-    mkc('mat.texture', 'Import texture', 'Import texture', 'Assign an image texture', {icon: G.import, run: () => {}, off: REASON.texture}),
+    mkc('mat.color', 'Material', 'Material and colour', 'Open the material editor: colour wheel and node graph', {icon: G.color, run: () => c.setLayouts(ls => ({...ls, [WS]: {...ls[WS], right: {...ls[WS].right, open: true, tab: 'material'}}})), off: noSel}),
+    mkc('mat.texture', 'Texture', 'Image texture', 'Add an image texture node to the selected material', {icon: G.library, run: () => c.setLayouts(ls => ({...ls, [WS]: {...ls[WS], right: {...ls[WS].right, open: true, tab: 'material'}}})), off: noSel}),
+    mkc('paint.brush', 'Paint', 'Paint on the surface', 'Draw colour directly on the model', {icon: G.paint, run: () => {}, off: REASON.paint}),
     ...(['sketch:Sketch:Add a sketch on a plane', 'boss:Boss:Extrude a sketch to add material', 'cut:Cut:Cut a hole through the part', 'revolve:Revolve:Revolve a profile about an axis', 'fillet:Fillet:Round edges', 'chamfer:Chamfer:Bevel edges', 'boolean:Boolean:Combine with a box, cylinder or sphere'] as const).map(x => {
       const [k, n, tip] = x.split(':');
       return mkc('model.' + k, n, n, tip, {icon: G.repair, run: () => a.addStep(k as any), off: sel?.kind === 'part' && c.cad ? undefined : c.cad ? REASON.featureSel : REASON.cad});
@@ -97,18 +102,40 @@ function makeCommands(c: Ctx, openMenu: (id: string, e: any) => void): Record<st
   return Object.fromEntries(list.map(x => [x.id, x]));
 }
 
-const DOC = ['file.new', 'file.open', 'file.save', 'file.import', '|', 'edit.undo', 'edit.redo'];
-const TOOLS = ['tool.select', 'tool.move', 'tool.rotate', 'tool.scale'];
-const TOOLBARS: Record<WsId, string[]> = {
-  home: ['file.new', 'file.open', 'file.import', 'robot.importUrdf'],
-  model: [...DOC, '|', ...TOOLS, '|', 'create.box', 'create.cylinder', 'create.sphere', 'create.frame', 'create.cadPart', 'create.part', '|', 'edit.duplicate', 'edit.delete', '|', 'model.sketch', 'model.boss', 'model.cut', 'model.revolve', 'model.fillet', 'model.chamfer', 'model.boolean', '|', 'menu.snap'],
-  mesh: [...DOC, '|', ...TOOLS, '|', 'edit.duplicate', 'edit.delete', '|', 'view.grid', 'view.frameSel', '|', 'menu.snap'],
-  assembly: [...DOC, '|', ...TOOLS, '|', 'edit.duplicate', 'edit.delete', '|', 'view.local', 'menu.snap'],
-  robot: [...DOC, '|', ...TOOLS, '|', 'robot.importUrdf', 'robot.exportUrdf', 'robot.exportUsd', 'robot.joint.zero', 'assembly.addLink', 'assembly.addJoint', 'assembly.validate', '|', 'view.local', 'menu.snap'],
-  materials: [...DOC, '|', 'tool.select', '|', 'mat.texture'],
-  simulate: [...DOC, '|', 'sim.play', 'sim.pause', 'sim.step', 'sim.reset'],
-  script: [...DOC, '|', 'script.run'],
+const RAIL: {title: string; items: string[]}[] = [
+  {title: 'TRANSFORM', items: ['tool.select', 'tool.move', 'tool.rotate', 'tool.scale']},
+  {title: 'CREATE', items: ['create.box', 'create.cylinder', 'create.sphere', 'create.frame']},
+  {title: 'CAD', items: ['create.cadPart', 'model.sketch', 'model.boss', 'model.cut', 'model.revolve', 'model.fillet', 'model.chamfer', 'model.boolean']},
+  {title: 'ROBOT', items: ['robot.importUrdf', 'robot.joint.zero', 'assembly.addLink', 'assembly.addJoint']},
+  {title: 'SURFACE', items: ['mat.color', 'mat.texture', 'paint.brush']},
+];
+const RAIL_LABEL: Record<string, string> = {
+  'tool.select': 'Select', 'tool.move': 'Move', 'tool.rotate': 'Rotate', 'tool.scale': 'Scale', 'create.box': 'Box', 'create.cylinder': 'Cylinder', 'create.sphere': 'Sphere', 'create.frame': 'Axes',
+  'create.cadPart': 'New part', 'model.sketch': 'Sketch', 'model.boss': 'Boss', 'model.cut': 'Cut', 'model.revolve': 'Revolve', 'model.fillet': 'Fillet', 'model.chamfer': 'Chamfer', 'model.boolean': 'Boolean',
+  'robot.importUrdf': 'Import', 'robot.joint.zero': 'Joint 0', 'assembly.addLink': 'Link', 'assembly.addJoint': 'Joint', 'mat.color': 'Colour', 'mat.texture': 'Texture', 'paint.brush': 'Paint',
 };
+const RAIL_ICON: Record<string, string> = {
+  'model.sketch': G.page, 'model.boss': G.add, 'model.cut': G.del, 'model.revolve': G.refresh, 'model.fillet': G.fit, 'model.chamfer': G.ruler, 'model.boolean': G.puzzle, 'create.cadPart': G.repair,
+  'robot.importUrdf': G.import, 'robot.joint.zero': G.history, 'assembly.addLink': G.cube, 'assembly.addJoint': G.link,
+};
+const QUICK = ['file.new', 'file.open', 'file.save', 'file.import', '|', 'edit.undo', 'edit.redo'];
+
+function RailBtn({m, label}: {m: Cmd; label: string}) {
+  const [hover, setHover] = useState(false);
+  const fg = m.off ? T.muted : m.active ? T.cyan : T.text;
+  return (
+    <View style={{zIndex: hover ? 70 : 1}}>
+      <Pressable accessibilityRole="button" accessibilityLabel={m.label} accessibilityState={{disabled: !!m.off, selected: !!m.active}} onPress={m.off ? undefined : () => { m.run(); focusViewport.fn(); }}
+        onHoverIn={() => setHover(true)} onHoverOut={() => setHover(false)}
+        style={{width: 54, height: 46, borderRadius: 6, alignItems: 'center', justifyContent: 'center', gap: 3, borderWidth: 1, opacity: m.off ? 0.5 : 1,
+          backgroundColor: m.active ? T.cyan + '22' : hover && !m.off ? T.hover : 'transparent', borderColor: m.active ? T.cyan + '88' : 'transparent'}}>
+        {m.shape ? <ShapeIcon kind={m.shape} size={17} color={fg} /> : m.icon ? <Ico g={m.icon} size={16} color={fg} /> : null}
+        <Text numberOfLines={1} style={{color: fg, fontSize: 10, fontWeight: '600'}}>{label}</Text>
+      </Pressable>
+      {hover ? <Tip text={`${m.tip}${m.hint ? `  (${m.hint})` : ''}`} reason={m.off} below={false} /> : null}
+    </View>
+  );
+}
 
 function MenuBarItem({label, open, onPress, onHover, onX}: {label: string; open: boolean; onPress: () => void; onHover: () => void; onX: (x: number) => void}) {
   const [hover, setHover] = useState(false);
@@ -120,7 +147,7 @@ function MenuBarItem({label, open, onPress, onHover, onX}: {label: string; open:
   );
 }
 
-const MENU_NAMES = ['File', 'Edit', 'View', 'Add', 'Select', 'Object', 'Tools', 'Robot', 'Simulation', 'Window', 'Help'];
+const MENU_NAMES = ['File', 'Edit', 'View', 'Create', 'Tools', 'Window', 'Help'];
 
 export default function Workbench({c}: {c: Ctx}) {
   const [menu, setMenu] = useState<{id: string; x: number; y: number; right?: boolean} | null>(null);
@@ -130,17 +157,17 @@ export default function Workbench({c}: {c: Ctx}) {
   const [welcome, setWelcome] = useState(true);
   const menuX = useRef<Record<string, number>>({});
   const start = useRef(0);
-  const L = c.layouts[c.ws];
-  const setL = (p: Partial<Layout>) => c.setLayouts(ls => ({...ls, [c.ws]: {...ls[c.ws], ...p}}));
+  const sel = c.sel;
+  const L = c.layouts[WS];
+  const setL = (p: Partial<Layout>) => c.setLayouts(ls => ({...ls, [WS]: {...ls[WS], ...p}}));
   const openMenu = (id: string, e: any) => { const ne = e?.nativeEvent ?? {}; setMenu({id, x: Math.max(8, (ne.pageX ?? ne.clientX ?? 300) - 24), y: (ne.pageY ?? ne.clientY ?? 130) + 18}); };
   const cmds = makeCommands(c, openMenu);
   const rootW = size.w;
   const wide = rootW >= 1320, narrow = rootW < 1100, tiny = rootW < 900;
-  const isHome = c.ws === 'home';
+  const isHome = false;
   const leftOpen = L.left.open && !isHome && !tiny;
   const rightOpen = L.right.open && !isHome;
   const bottomOpen = L.bottom.open && !isHome;
-  const sel = c.sel;
   const adapterShort = c.t ? c.t.adapter.replace(/NVIDIA GeForce |AMD Radeon |Intel\(R\) /g, '') : 'starting';
 
   // right click in the viewport: native resolved the target and selection; place the menu at the pointer in window coordinates
@@ -151,6 +178,16 @@ export default function Workbench({c}: {c: Ctx}) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [c.contextEvent?.n]);
   useEffect(() => { if (c.doc && c.doc.nodes.length > 0) { setWelcome(false); } }, [c.doc?.nodes.length]);
+  // one environment: the panel that edits what you selected comes forward (a part -> its features, a robot link -> its joint)
+  const selKey = sel ? `${sel.id}|${sel.kind}|${sel.joint ? 'j' : ''}` : '';
+  useEffect(() => {
+    if (!sel) { return; }
+    const want: Layout['right']['tab'] | null = sel.kind === 'part' && sel.feature ? 'features' : sel.joint ? 'joint' : null;
+    const cur = c.layouts[WS].right.tab;
+    if (want && cur !== want) { c.setLayouts(ls => ({...ls, [WS]: {...ls[WS], right: {...ls[WS].right, open: true, tab: want}}})); }
+    else if (!want && (cur === 'features' || cur === 'joint')) { c.setLayouts(ls => ({...ls, [WS]: {...ls[WS], right: {...ls[WS].right, tab: 'inspector'}}})); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selKey]);
   useEffect(() => { setMenu(null); setCtxMenu(null); }, [c.pressN]);  // a click on the native viewport dismisses menus
 
   const ci = (id: string, over: Partial<MenuItem> = {}): MenuItem => { const m = cmds[id]; return {label: m.title, hint: m.hint, icon: m.icon, disabled: !!m.off, reason: m.off, check: m.active && !m.icon && !m.shape ? true : undefined, onPress: m.run, ...over}; };
@@ -173,16 +210,17 @@ export default function Workbench({c}: {c: Ctx}) {
     }
     if (id === 'snap') { return SNAPS.map((s, i) => ({label: i === 0 ? 'Snapping off' : `Snap ${s.label} / ${s.a}°`, check: c.snap === i, onPress: () => c.a.setSnap(i)})); }
     if (id === 'settings') { return [{label: 'Reset layout', icon: G.refresh, onPress: () => c.setLayouts(defaultLayouts())}, {label: 'Check for updates…', icon: G.refresh, onPress: () => c.a.checkUpdate()}, {label: 'Check for updates automatically', check: c.autoUpdate, onPress: () => c.a.setAutoUpdate(!c.autoUpdate)}, ci('app.legacy'), SEP, {label: `Anishape ${VERSION}`, disabled: true}]; }
+    const menus_robot = (): MenuItem[] => [{label: 'Robot', children: [ci('robot.importUrdf'), ci('robot.exportUrdf'), ci('robot.exportUsd'), SEP, ci('robot.joint.zero'), SEP, ci('assembly.addLink'), ci('assembly.addJoint'), ci('assembly.validate')]}, {label: 'Simulation', children: [ci('sim.play'), ci('sim.pause'), ci('sim.step'), ci('sim.reset')]}];
     const menus: Record<string, MenuItem[]> = {
       File: [ci('file.new'), ci('file.open'), SEP, ci('file.save'), ci('file.saveAs'), SEP,
         {label: 'Import', children: [ci('file.import'), ci('robot.importUrdf')]}, {label: 'Export', children: [ci('file.exportScene'), ci('file.exportSelection'), SEP, ci('robot.exportUrdf'), ci('robot.exportUsd'), SEP, ci('file.exportStep'), ci('file.exportStl'), ci('file.exportDrawing')]}, SEP,
         gated('Recent projects', 'Recent projects are not tracked yet.'), gated('Package project…', 'Not implemented yet.')],
       Edit: [ci('edit.undo'), ci('edit.redo'), SEP, gated('Cut / Copy / Paste', 'Clipboard is not implemented; use Duplicate.'), ci('edit.duplicate'), ci('edit.delete'), SEP, gated('Preferences…', 'Not implemented yet.')],
       View: [...views(), SEP, ci('view.frameSel'), ci('view.frameAll'), SEP, ci('view.grid'), ci('view.local'), SEP, gated('Split view / maximize viewport', 'Multiple viewports and docking are under development.')],
-      Add: [{label: 'Primitive', children: primitives()}, ci('create.frame'), ci('create.cadPart'), ci('create.part'), SEP, ci('assembly.addLink'), ci('assembly.addJoint'), gated('Light / camera / sensor / collision shape', 'Not implemented yet.')],
+      Create: [{label: 'Primitive', children: primitives()}, ci('create.frame'), ci('create.cadPart'), ci('create.part'), SEP, ci('assembly.addLink'), ci('assembly.addJoint'), gated('Light / camera / sensor / collision shape', 'Not implemented yet.')],
       Select: [ci('edit.deselect'), gated('All / Invert / By type', 'Multi-selection is not implemented yet.')],
       Object: [{label: 'Transform', children: [ci('tool.move'), ci('tool.rotate'), ci('tool.scale'), SEP, ci('edit.resetTransform')]}, ci('edit.hide'), ci('edit.duplicate'), ci('edit.delete'), SEP, gated('Group / Parent', 'Not implemented yet (reparenting exists in the API only).')],
-      Tools: [{label: 'Snapping', children: SNAPS.map((s, i) => ({label: i === 0 ? 'Off' : `${s.label} / ${s.a}°`, check: c.snap === i, onPress: () => c.a.setSnap(i)}))}, {label: 'CAD features', children: menuItems('features')}, gated('Measure', 'Not implemented yet.')],
+      Tools: [...menus_robot(), SEP, {label: 'Snapping', children: SNAPS.map((s, i) => ({label: i === 0 ? 'Off' : `${s.label} / ${s.a}°`, check: c.snap === i, onPress: () => c.a.setSnap(i)}))}, {label: 'CAD features', children: menuItems('features')}, gated('Measure', 'Not implemented yet.')],
       Robot: [ci('robot.importUrdf'), ci('robot.exportUrdf'), ci('robot.exportUsd'), SEP, ci('robot.joint.zero'), SEP, ci('assembly.addLink'), ci('assembly.addJoint'), ci('assembly.validate')],
       Simulation: [ci('sim.play'), ci('sim.pause'), ci('sim.step'), ci('sim.reset')],
       Window: [{label: 'Panels', children: [togglePanel('left'), togglePanel('right'), SEP, togglePanel('bottom', 'console'), togglePanel('bottom', 'diagnostics'), togglePanel('bottom', 'jobs'), togglePanel('bottom', 'assets'), togglePanel('bottom', 'timeline')]},
@@ -208,10 +246,10 @@ export default function Workbench({c}: {c: Ctx}) {
   const openTab = (tab: Layout['bottom']['tab']) => setL({bottom: {...L.bottom, open: !(L.bottom.open && L.bottom.tab === tab), tab}});
   const status = c.busy || (c.logs[0] && Date.now() - c.logs[0].t < 9000 ? c.logs[0].text : '');
   const statusBad = /fail|rejected|error/i.test(status);
-  const bottomTabs: [Layout['bottom']['tab'], string][] = [['timeline', 'Timeline'], ['console', 'Console'], ['diagnostics', 'Diagnostics'], ['jobs', 'Jobs'], ['assets', 'Assets']];
-  const leftBody = L.left.tab === 'scene' ? <SceneOutliner c={c} /> : <FeaturesPanel c={c} />;
-  const rightBody = L.right.tab === 'inspector' ? <Inspector c={c} /> : L.right.tab === 'joint' ? <JointPanel c={c} /> : <MaterialPanel c={c} />;
-  const bottomBody = L.bottom.tab === 'timeline' ? <TimelinePanel /> : L.bottom.tab === 'console' ? <ConsolePanel c={c} /> : L.bottom.tab === 'diagnostics' ? <DiagnosticsPanel c={c} /> : L.bottom.tab === 'jobs' ? <JobsPanel c={c} /> : <AssetsPanel c={c} />;
+  const bottomTabs: [Layout['bottom']['tab'], string][] = [['nodes', 'Nodes'], ['console', 'Console'], ['diagnostics', 'Diagnostics'], ['jobs', 'Jobs'], ['assets', 'Assets']];
+  const leftBody = <SceneOutliner c={c} />;
+  const rightBody = L.right.tab === 'inspector' ? <Inspector c={c} /> : L.right.tab === 'joint' ? <JointPanel c={c} /> : L.right.tab === 'features' ? <FeaturesPanel c={c} /> : <MaterialPanel c={c} />;
+  const bottomBody = L.bottom.tab === 'nodes' ? <NodeEditorPanel c={c} /> : L.bottom.tab === 'timeline' ? <TimelinePanel /> : L.bottom.tab === 'console' ? <ConsolePanel c={c} /> : L.bottom.tab === 'diagnostics' ? <DiagnosticsPanel c={c} /> : L.bottom.tab === 'jobs' ? <JobsPanel c={c} /> : <AssetsPanel c={c} />;
   const clampX = (x: number, w: number) => Math.max(4, Math.min(x, size.w - w - 4));
   const clampY = (y: number, h: number) => Math.max(4, Math.min(y, size.h - h - 4));
 
@@ -241,6 +279,7 @@ export default function Workbench({c}: {c: Ctx}) {
               onHover={() => { if (menu && menu.id !== n && MENU_NAMES.includes(menu.id)) { setMenu({id: n, x: (menuX.current[n] ?? 0) + 6, y: 56}); } }} />
           ))}
         </ScrollView>
+        {!tiny ? <View style={{flexDirection: 'row', alignItems: 'center', gap: 1, paddingHorizontal: 6}}>{QUICK.map(toolbarBtn)}</View> : null}
         {!narrow ? (
           <View style={{width: 230, zIndex: 80}}>
             <SearchField value={q} onChange={setQ} placeholder="Find a command…" a11y="Command search" onSubmit={() => { const m = found.find(x => !x.off); if (m) { setQ(''); m.run(); } }} />
@@ -256,33 +295,6 @@ export default function Workbench({c}: {c: Ctx}) {
             ) : null}
           </View>
         ) : null}
-      </View>
-
-      {/* ---------------- workspace tabs (34) */}
-      <View style={{height: 34, flexDirection: 'row', alignItems: 'flex-end', borderBottomWidth: 1, borderBottomColor: T.border, backgroundColor: T.panel, zIndex: 50}}>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{paddingHorizontal: 6, alignItems: 'flex-end'}}>
-          {WORKSPACES.map(w => {
-            const on = c.ws === w.id;
-            return (
-              <Pressable key={w.id} accessibilityRole="tab" accessibilityLabel={`${w.title} workspace`} accessibilityState={{selected: on}} onPress={() => c.setWs(w.id)}
-                style={{height: 32, paddingHorizontal: narrow ? 9 : 14, flexDirection: 'row', alignItems: 'center', gap: 7, borderBottomWidth: 2, borderBottomColor: on ? T.violet : 'transparent'}}>
-                <Ico g={w.icon} size={14} color={on ? T.violet : T.text2} />
-                <Text style={{color: on ? T.text : T.text2, fontSize: 12.5, fontWeight: on ? '600' : '400'}}>{w.title}</Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
-        <View style={{flex: 1}} />
-        <View style={{height: 32, justifyContent: 'center', paddingRight: 8}}>
-          <TBtn icon={G.settings} label="Settings" tip="Layout, legacy studio, version" onPress={() => setMenu({id: 'settings', x: 8, y: 62, right: true})} style={{width: 28}} />
-        </View>
-      </View>
-
-      {/* ---------------- contextual toolbar (36) */}
-      <View style={{height: 36, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6, backgroundColor: T.panel, borderBottomWidth: 1, borderBottomColor: T.border, zIndex: 40}}>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{alignItems: 'center', gap: 1, paddingRight: 8}} style={{flex: 1, overflow: 'visible'}}>
-          {TOOLBARS[c.ws].map(toolbarBtn)}
-        </ScrollView>
       </View>
 
       {c.recovery.length > 0 && (
@@ -311,13 +323,21 @@ export default function Workbench({c}: {c: Ctx}) {
       {/* ---------------- main area: docks + flat viewport */}
       <View style={{flex: 1}}>
         <View style={{flex: 1, flexDirection: 'row'}}>
+          <View style={{width: 122, backgroundColor: T.panel, borderRightWidth: 1, borderRightColor: T.border}}>
+            <ScrollView contentContainerStyle={{padding: 5, gap: 4}} showsVerticalScrollIndicator={false}>
+              {RAIL.map(g => (
+                <View key={g.title} style={{gap: 2}}>
+                  <Text style={{color: T.muted, fontSize: 9.5, fontWeight: '700', letterSpacing: 1, paddingLeft: 3, paddingTop: 4}}>{g.title}</Text>
+                  <View style={{flexDirection: 'row', flexWrap: 'wrap', gap: 2}}>
+                    {g.items.map(id => cmds[id] ? <RailBtn key={id} m={{...cmds[id], icon: RAIL_ICON[id] ?? cmds[id].icon}} label={RAIL_LABEL[id] ?? cmds[id].label} /> : null)}
+                  </View>
+                </View>
+              ))}
+            </ScrollView>
+          </View>
           {leftOpen ? (<>
             <View style={{width: L.left.w, backgroundColor: T.panel}}>
-              <View style={{flexDirection: 'row', borderBottomWidth: 1, borderBottomColor: T.border}}>
-                <PanelTab label="Scene" on={L.left.tab === 'scene'} onPress={() => setL({left: {...L.left, tab: 'scene'}})} />
-                <PanelTab label="Features" on={L.left.tab === 'features'} onPress={() => setL({left: {...L.left, tab: 'features'}})} />
-                <PanelTab label="Layers" on={false} onPress={() => {}} disabled reason={REASON.layers} />
-              </View>
+              <View style={{height: 28, paddingHorizontal: 10, justifyContent: 'center', borderBottomWidth: 1, borderBottomColor: T.border}}><Text style={{color: T.text2, fontSize: 11.5, fontWeight: '700', letterSpacing: 0.8}}>SCENE</Text></View>
               <PanelBoundary name="Scene" resetKey={`${L.left.tab}`}>{leftBody}</PanelBoundary>
             </View>
             <Splitter dir="v" onStart={() => { start.current = L.left.w; }} onResize={d => setL({left: {...L.left, w: clamp(start.current + d, 180, 400)}})} />
@@ -341,7 +361,7 @@ export default function Workbench({c}: {c: Ctx}) {
             </View>
             <View ref={c.vpRef} collapsable={false} style={{flex: 1, backgroundColor: T.viewport}}>
               <AnishapeViewport testID={c.ID} focusable style={{flex: 1}} />
-              {!isHome ? <View pointerEvents="none" style={{position: 'absolute', left: 10, top: 8}}><Text style={{color: T.text2, fontSize: 11.5}}>{c.t?.ortho ? 'Orthographic' : 'Perspective'} · Solid · {c.local ? 'Local' : 'World'}{c.snap > 0 ? ` · snap ${SNAPS[c.snap].label}` : ''}</Text></View> : null}
+              {!isHome ? <View pointerEvents="none" style={{position: 'absolute', left: 10, top: 8}}><Text style={{color: T.text2, fontSize: 11.5}}>{c.gizmo === 'none' ? 'Select' : c.gizmo === 'translate' ? 'Move' : c.gizmo === 'rotate' ? 'Rotate' : 'Scale'} · {c.t?.ortho ? 'Orthographic' : 'Perspective'} · Solid · {c.local ? 'Local' : 'World'}{c.snap > 0 ? ` · snap ${SNAPS[c.snap].label}` : ''}</Text></View> : null}
               {welcome && !isHome && c.doc && c.doc.nodes.length === 0 ? (
                 <View style={{position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, alignItems: 'center', justifyContent: 'center'}} pointerEvents="box-none">
                   <View style={{width: Math.min(640, size.w - 60), padding: 18, borderRadius: 8, backgroundColor: T.panel + 'f2', borderWidth: 1, borderColor: T.border, gap: 12}}>
@@ -376,10 +396,10 @@ export default function Workbench({c}: {c: Ctx}) {
             <Splitter dir="v" onStart={() => { start.current = L.right.w; }} onResize={d => setL({right: {...L.right, w: clamp(start.current - d, 240, 480)}})} />
             <View style={{width: L.right.w, backgroundColor: T.panel}}>
               <View style={{flexDirection: 'row', borderBottomWidth: 1, borderBottomColor: T.border}}>
-                <PanelTab label="Inspector" on={L.right.tab === 'inspector'} onPress={() => setL({right: {...L.right, tab: 'inspector'}})} />
-                <PanelTab label="Joint" on={L.right.tab === 'joint'} onPress={() => setL({right: {...L.right, tab: 'joint'}})} />
-                <PanelTab label="Physics" on={false} onPress={() => {}} disabled reason={REASON.sim} />
+                <PanelTab label="Properties" on={L.right.tab === 'inspector'} onPress={() => setL({right: {...L.right, tab: 'inspector'}})} />
+                <PanelTab label="Features" on={L.right.tab === 'features'} onPress={() => setL({right: {...L.right, tab: 'features'}})} />
                 <PanelTab label="Material" on={L.right.tab === 'material'} onPress={() => setL({right: {...L.right, tab: 'material'}})} />
+                <PanelTab label="Joint" on={L.right.tab === 'joint'} onPress={() => setL({right: {...L.right, tab: 'joint'}})} />
               </View>
               <PanelBoundary name="Inspector" resetKey={`${L.right.tab}|${sel?.id}`}>{rightBody}</PanelBoundary>
             </View>

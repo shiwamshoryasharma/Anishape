@@ -103,3 +103,7 @@ Found by running the app: `accessibilityValue` with non-integer numbers makes Re
 - Menu keyboard navigation, recent projects, clipboard, multi-selection.
 - Not verified: the update **install** step on a machine that has an older version installed (the download and checksum check was verified end to end, see below); DPI other than 125 %, high contrast, reduced motion, other GPUs, a clean machine, the interactive installer wizard beyond rendering the form, performance benchmarks.
 - The original "URDF import fails" report could not be tied to a cause (no failing file was supplied).
+
+## alpha.5: one studio (redesign)
+
+The eight workspaces, the workspace tab strip and the per-workspace toolbars are gone. There is one environment: a tool rail on the left (Transform, Create, CAD, Robot, Surface groups; gated tools say why), the scene outliner, one viewport, and one right dock whose tabs (Properties, Features, Material, Joint) follow the selection (a part opens its Features, a robot link its Joint). The bottom dock holds Nodes (the material graph editor), Console, Diagnostics, Jobs and Assets. The menu bar is File, Edit, View, Create, Tools, Window, Help; quick actions (new, open, save, import, undo, redo) sit in the same row. The old `tools/test-input.ps1` harness drove the workspace tabs and is out of date for this shell.

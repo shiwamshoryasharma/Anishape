@@ -76,7 +76,7 @@ Autosave: `%LOCALAPPDATA%\Anishape\recovery\<projectId>.autosave.anishape` (over
 | COLLADA `.dae` | yes | no | `triangles`, `polylist`, `polygons`; `library_nodes`/`instance_node`; `matrix`/`translate`/`rotate`/`scale`; `<unit>`, `<up_axis>`; effects `phong`/`blinn`/`lambert`/`constant` (diffuse colour or texture path, transparency, shininess); `bind_material`. Skinned meshes are imported in the bind pose. Not read: `trifans`/`tristrips`/lines, animations, cameras, lights. |
 | STEP AP203/214 | yes (tessellated to a mesh node) | yes, from parametric parts (millimetres) | Import keeps the shape's tessellation, not its feature history; export writes the exact B-rep. Needs the OpenCascade runtime. |
 | URDF | yes (`robot.import`, see docs/urdf-import-troubleshooting.md) | yes (`scene.export`; links, joints with axis and limits, meshes as STL next to the file) | Joint positions are exported at q = 0 with the authored limits. Mass, inertia and collision geometry are not stored in the document, so they are not written. |
-| USD | no | yes, `.usda` text (`scene.export`) | Xform hierarchy (translate + orient), Cube / Cylinder / Sphere / Mesh, `UsdPreviewSurface` materials, joint metadata as `custom string anishape:joint`. No USD physics schema, no textures; not validated with Pixar's tools. |
+| USD | yes, `.usda` text and `.usdz` (`robot.import`) | yes, `.usda` text (`scene.export`) | **Import:** layer metadata (`upAxis`, `metersPerUnit`, `defaultPrim`), sublayers, `references` / `payload` to relative files and internal prims, variant selections, `xformOp` stacks (translate, scale, orient, rotateXYZ..., transform, `!invert!`, `!resetXformStack!`), `Mesh` (fan-triangulated, `leftHanded`), `Cube`, `Sphere`, `Cylinder` (axis folded into the pose), `Capsule` (shown as a cylinder, with a warning), UsdShade bindings (UsdPreviewSurface and OmniPBR constants), `primvars:displayColor`, invisible / guide / proxy / inactive prims skipped, **UsdPhysics** rigid bodies and `PhysicsRevolute/Prismatic/FixedJoint` (axis through `localRot1`, limits in degrees / metres) re-parented into a link tree like a URDF, Anishape's own `anishape:joint` / `anishape:name` attributes (exact round trip). **Not read:** binary crate files (convert with `usdcat in.usd -o out.usda`), time samples (the first sample is used), skinning, lights, cameras, textures (colour constants only), GeomSubset materials, instancing semantics (instances are expanded). References never leave to `omniverse://` or `http`; absolute paths need the allow-absolute option. **Export:** Xform hierarchy, meshes / primitives, UsdPreviewSurface materials, **UsdPhysics** (`PhysicsRigidBodyAPI` on link frames, `PhysicsArticulationRootAPI` on the base link, `Physics*Joint` prims with body0 / body1 / localPos / localRot / axis / limits; nested bodies reset their transform stack) plus the `anishape:joint` attribute. Mass, inertia and collision shapes are not authored. |
 | glTF binary (`.glb`) export | (import above) | yes (`scene.export`) | Y-up root rotation, one mesh per geometry, PBR factors. No textures, no animation. |
 | OBJ + MTL export | (import above) | yes (`scene.export`) | World-baked geometry. |
 | SVG / DXF drawing | no | yes, parametric parts (`geometry.exportDrawing`) | Three orthographic views, hidden lines, overall dimensions, title block. DXF is R12 ASCII in millimetres (layers VISIBLE, HIDDEN, DIM, TEXT, FRAME; the hidden layer is grey rather than dashed). No sections, no per-feature dimensions. |
@@ -94,3 +94,20 @@ A link frame imported from a URDF carries `joint`, the joint that attaches it to
 ```
 
 `type` is `fixed`, `revolute`, `continuous` or `prismatic` (planar and floating joints are stored as `fixed`). `origin` is the joint origin at q = 0 in the parent link frame (quaternion `x,y,z,w`), `q` the current position (radians or metres). The node's own `translation`/`rotation` always equal `origin * motion(q)`. Files without `joint` are unchanged; older readers ignore nothing they need because the field is optional.
+
+## Surface materials and images
+
+A node carries an optional `material` graph (core/Material.h); `scene.node.material {graph}` validates and compiles it natively.
+
+```json
+{ "nodes": [ {"id":"c1","type":"color","rgb":[0.9,0.2,0.1],"x":24,"y":20},
+             {"id":"i1","type":"image","image":"<sha256 of an imported picture>","tiling":[2,2],"x":24,"y":120},
+             {"id":"v1","type":"value","v":0.3},
+             {"id":"m1","type":"multiply","a":"c1","b":"i1"},
+             {"id":"x1","type":"mix","a":"m1","b":"c1","factor":"v1"},
+             {"id":"out","type":"output","baseColor":"x1","roughness":"v1","metallic":0.1} ] }
+```
+
+- Node types: `color`, `image`, `value`, `multiply`, `mix`, `output` (exactly one). Inputs are node ids (edges); `factor`, `roughness`, `metallic` may be plain numbers or a Value node.
+- The renderer evaluates `base = mix(A, B, f)` (or `A * B`) where A and B are each a colour times an optional picture. Pictures are projected **triplanar in object space** (meshes carry no UV coordinates); `tiling` is repeats per metre. Roughness and metallic drive the specular lobe and the diffuse / specular split. Anything else (a picture driving roughness, mixes nested in mixes) is refused with a message naming the node.
+- Pictures are stored in the project as `assets/<sha256>.img` (the original file bytes, listed under `images` in the manifest) and decoded when drawn (mip chain built on load, 4096 px per side at most). Only pictures a graph still uses are saved.

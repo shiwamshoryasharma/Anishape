@@ -31,18 +31,32 @@ cbuffer Cb : register(b0) {
   float4 color;   // rgb + alpha
   float4 misc;    // xyz camera position, w grid fade distance
   float4 misc2;   // x time, y selected flag
+  float4 tA;      // graph material: source A tint rgb, flags (1 graph, 2 image A, 4 has B, 8 multiply, 16 image B)
+  float4 tB;      // source B tint rgb, mix factor
+  float4 m1;      // roughness, metallic, tiling A
+  float4 m2;      // tiling B
 };
+Texture2D t0 : register(t0);
+Texture2D t1 : register(t1);
+SamplerState smp : register(s0);
 struct MeshV { float3 p : POSITION; float3 n : NORMAL; };
-struct MeshP { float4 pos : SV_POSITION; float3 wp : TEXCOORD0; float3 n : TEXCOORD1; };
+struct MeshP { float4 pos : SV_POSITION; float3 wp : TEXCOORD0; float3 n : TEXCOORD1; float3 lp : TEXCOORD2; float3 ln : TEXCOORD3; };
 MeshP VSMesh(MeshV i) {
   MeshP o;
   float4 w = mul(float4(i.p, 1), model);
   o.pos = mul(w, vp);
   o.wp = w.xyz;
+  o.lp = i.p * float3(length(model[0].xyz), length(model[1].xyz), length(model[2].xyz));  // object space in metres: a texture sticks to its object
+  o.ln = i.n;
   // exact inverse-transpose for rotation*non-uniform-scale (rows of the upper 3x3 are scale_i * rotated axis_i)
   float3 r0 = model[0].xyz, r1 = model[1].xyz, r2 = model[2].xyz;
   o.n = normalize(i.n.x * r0 / max(dot(r0, r0), 1e-8) + i.n.y * r1 / max(dot(r1, r1), 1e-8) + i.n.z * r2 / max(dot(r2, r2), 1e-8));
   return o;
+}
+float3 Tri(Texture2D t, float3 p, float3 n, float2 k) {  // triplanar projection: meshes carry no UV coordinates
+  float3 w = pow(abs(n), 4.0);
+  w /= max(w.x + w.y + w.z, 1e-5);
+  return t.Sample(smp, p.yz * k).rgb * w.x + t.Sample(smp, p.xz * k).rgb * w.y + t.Sample(smp, p.xy * k).rgb * w.z;
 }
 float4 PSMesh(MeshP i) : SV_TARGET {
   float3 N = normalize(i.n);
@@ -50,12 +64,29 @@ float4 PSMesh(MeshP i) : SV_TARGET {
   float3 L = normalize(float3(0.45, -0.35, 0.85));
   float3 L2 = normalize(float3(-0.6, 0.5, 0.25));   // cool fill from the opposite side keeps shadowed faces readable
   float3 H = normalize(L + V);
+  float3 base = color.rgb;
+  float rough = 0.55, metal = 0.0;
+  uint fl = (uint)(tA.w + 0.5);
+  if (fl & 1) {
+    float3 a = tA.rgb;
+    if (fl & 2) a *= Tri(t0, i.lp, normalize(i.ln), m1.zw);
+    base = a;
+    if (fl & 4) {
+      float3 b = tB.rgb;
+      if (fl & 16) b *= Tri(t1, i.lp, normalize(i.ln), m2.xy);
+      base = (fl & 8) ? a * b : lerp(a, b, tB.w);
+    }
+    rough = m1.x;
+    metal = m1.y;
+  }
   float ndl = saturate(dot(N, L));
   float fill = saturate(dot(N, L2));
   float3 hemi = lerp(float3(0.08, 0.09, 0.13), float3(0.34, 0.38, 0.48), N.z * 0.5 + 0.5);
-  float spec = pow(saturate(dot(N, H)), 56.0) * 0.30;
+  float spec = pow(saturate(dot(N, H)), lerp(140.0, 8.0, rough)) * lerp(0.55, 0.10, rough);
   float fres = pow(1.0 - saturate(dot(N, V)), 3.0);
-  float3 c = color.rgb * (hemi + float3(1.0, 0.97, 0.92) * ndl * 0.80 + float3(0.45, 0.55, 0.75) * fill * 0.22) + spec + float3(0.3, 0.5, 0.9) * fres * 0.16;
+  float3 diffuse = base * (1.0 - metal * 0.85);
+  float3 specCol = lerp(float3(1, 1, 1), base, metal);
+  float3 c = diffuse * (hemi + float3(1.0, 0.97, 0.92) * ndl * 0.80 + float3(0.45, 0.55, 0.75) * fill * 0.22) + spec * specCol + float3(0.3, 0.5, 0.9) * fres * 0.16;
   if (misc2.y > 0.5) c = lerp(c, float3(0.22, 0.84, 0.93), 0.22);
   return float4(c, 1);
 }
@@ -94,8 +125,9 @@ struct Cb {
   XMFLOAT4 color;
   XMFLOAT4 misc;
   XMFLOAT4 misc2;
+  XMFLOAT4 tA, tB, m1, m2;
 };
-static_assert(sizeof(Cb) / 4 <= 64, "root constants limited to 64 DWORDs");
+static_assert(sizeof(Cb) / 4 + 2 <= 64, "root constants (+ two descriptor tables) are limited to 64 DWORDs");
 
 struct MeshV {
   float p[3];
@@ -261,6 +293,9 @@ void Renderer::Shutdown() {
   rtvHeap_.Reset();
   dsvHeap_.Reset();
   gpuMeshes_.clear();
+  images_.clear();
+  for (auto& u : uploads_) u.clear();
+  srvHeap_.Reset();
   psoMesh_.Reset(); psoLine_.Reset(); psoBg_.Reset(); rootSig_.Reset();
   vbCube_.Reset(); ibCube_.Reset(); vbEdges_.Reset(); vbGrid_.Reset();
   vbCyl_.Reset(); ibCyl_.Reset(); vbSph_.Reset(); ibSph_.Reset(); vbAxes_.Reset(); psoOverlay_.Reset();
@@ -412,15 +447,41 @@ void Renderer::ReleaseTargets() {
 }
 
 bool Renderer::CreateGpuResources(std::string* error) {
-  // root signature: 1 table-less root constant block (b0)
-  D3D12_ROOT_PARAMETER rp{};
-  rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-  rp.Constants = {0, 0, sizeof(Cb) / 4};
-  rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-  D3D12_ROOT_SIGNATURE_DESC rsd{1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+  // root signature: root constants (b0), two single-descriptor SRV tables (t0, t1: material images) and one anisotropic wrap sampler
+  D3D12_DESCRIPTOR_RANGE range[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}, {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}};
+  D3D12_ROOT_PARAMETER rp[3]{};
+  rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+  rp[0].Constants = {0, 0, sizeof(Cb) / 4};
+  rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  for (int k = 1; k <= 2; ++k) {
+    rp[k].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[k].DescriptorTable = {1, &range[k - 1]};
+    rp[k].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+  }
+  D3D12_STATIC_SAMPLER_DESC ss{};
+  ss.Filter = D3D12_FILTER_ANISOTROPIC;
+  ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+  ss.MaxAnisotropy = 8;
+  ss.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+  ss.MaxLOD = D3D12_FLOAT32_MAX;
+  ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+  D3D12_ROOT_SIGNATURE_DESC rsd{3, rp, 1, &ss, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
   ComPtr<ID3DBlob> blob, errs;
   if (Check(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errs), error, "SerializeRootSignature") < 0) return false;
   if (Check(device_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rootSig_)), error, "CreateRootSignature") < 0) return false;
+  images_.clear();
+  for (auto& u : uploads_) u.clear();
+  nextSrv_ = 0;
+  srvHeap_.Reset();
+  {
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSrvCapacity, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    if (Check(device_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap_)), error, "CreateDescriptorHeap(SRV)") < 0) return false;
+    srvInc_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    auto w = std::make_shared<ImageData>();
+    w->width = w->height = 1;
+    w->rgba = {255, 255, 255, 255};
+    white_ = w;
+  }
 
   auto compile = [&](const char* entry, const char* target, ComPtr<ID3DBlob>& out) {
     ComPtr<ID3DBlob> e;
@@ -664,6 +725,92 @@ XMMATRIX Renderer::ViewProj() const {
   return view * proj;
 }
 
+uint32_t Renderer::EnsureImage(ID3D12GraphicsCommandList* cl, const std::shared_ptr<const ImageData>& img) {
+  const std::shared_ptr<const ImageData>& use = img ? img : white_;
+  if (!use) return 0;
+  if (auto it = images_.find(use.get()); it != images_.end()) return it->second.slot;
+  if (use->width == 0 || use->height == 0 || use->rgba.size() < (size_t)use->width * use->height * 4) return 0;
+  if (nextSrv_ >= kSrvCapacity) return 0;  // out of descriptor slots: later images fall back to white (256 distinct images per scene)
+  // CPU mip chain (2x2 box filter): without it textures shimmer when the camera moves away
+  std::vector<std::vector<uint8_t>> levels;
+  std::vector<std::pair<uint32_t, uint32_t>> dims;
+  levels.push_back(std::vector<uint8_t>(use->rgba.begin(), use->rgba.begin() + (std::ptrdiff_t)((size_t)use->width * use->height * 4)));
+  dims.push_back({use->width, use->height});
+  while (dims.back().first > 1 || dims.back().second > 1) {
+    const auto [w, h] = dims.back();
+    const uint32_t nw = std::max(1u, w / 2), nh = std::max(1u, h / 2);
+    std::vector<uint8_t> next((size_t)nw * nh * 4);
+    const auto& src = levels.back();
+    for (uint32_t y = 0; y < nh; ++y)
+      for (uint32_t x = 0; x < nw; ++x)
+        for (int c = 0; c < 4; ++c) {
+          const uint32_t x0 = std::min(w - 1, x * 2), x1 = std::min(w - 1, x * 2 + 1), y0 = std::min(h - 1, y * 2), y1 = std::min(h - 1, y * 2 + 1);
+          const uint32_t sum = src[((size_t)y0 * w + x0) * 4 + c] + src[((size_t)y0 * w + x1) * 4 + c] + src[((size_t)y1 * w + x0) * 4 + c] + src[((size_t)y1 * w + x1) * 4 + c];
+          next[((size_t)y * nw + x) * 4 + c] = (uint8_t)((sum + 2) / 4);
+        }
+    levels.push_back(std::move(next));
+    dims.push_back({nw, nh});
+  }
+  D3D12_RESOURCE_DESC td{};
+  td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  td.Width = use->width;
+  td.Height = use->height;
+  td.DepthOrArraySize = 1;
+  td.MipLevels = (UINT16)levels.size();
+  td.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+  td.SampleDesc.Count = 1;
+  D3D12_HEAP_PROPERTIES defaultHeap{D3D12_HEAP_TYPE_DEFAULT};
+  GpuImage gi;
+  if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&gi.tex)))) return 0;
+  std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp(levels.size());
+  std::vector<UINT> rows(levels.size());
+  std::vector<UINT64> rowBytes(levels.size());
+  UINT64 total = 0;
+  device_->GetCopyableFootprints(&td, 0, (UINT)levels.size(), 0, fp.data(), rows.data(), rowBytes.data(), &total);
+  D3D12_HEAP_PROPERTIES uploadHeap{D3D12_HEAP_TYPE_UPLOAD};
+  D3D12_RESOURCE_DESC bd{};
+  bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  bd.Width = total;
+  bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+  bd.SampleDesc.Count = 1;
+  bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  ComPtr<ID3D12Resource> upload;
+  if (FAILED(device_->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload)))) return 0;
+  uint8_t* mapped = nullptr;
+  D3D12_RANGE none{0, 0};
+  if (FAILED(upload->Map(0, &none, (void**)&mapped))) return 0;
+  for (size_t m = 0; m < levels.size(); ++m)
+    for (UINT r = 0; r < rows[m]; ++r)
+      memcpy(mapped + fp[m].Offset + (size_t)r * fp[m].Footprint.RowPitch, levels[m].data() + (size_t)r * dims[m].first * 4, (size_t)dims[m].first * 4);
+  upload->Unmap(0, nullptr);
+  for (size_t m = 0; m < levels.size(); ++m) {
+    D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+    dst.pResource = gi.tex.Get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.SubresourceIndex = (UINT)m;
+    src.pResource = upload.Get();
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint = fp[m];
+    cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  }
+  auto bar = Transition(gi.tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+  cl->ResourceBarrier(1, &bar);
+  D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+  sv.Format = td.Format;
+  sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  sv.Texture2D.MipLevels = (UINT)levels.size();
+  gi.slot = nextSrv_++;
+  D3D12_CPU_DESCRIPTOR_HANDLE h = srvHeap_->GetCPUDescriptorHandleForHeapStart();
+  h.ptr += (SIZE_T)gi.slot * srvInc_;
+  device_->CreateShaderResourceView(gi.tex.Get(), &sv, h);
+  gi.keep = use;
+  uploads_[curSlot_].push_back(std::move(upload));
+  const uint32_t slot = gi.slot;
+  images_[use.get()] = std::move(gi);
+  return slot;
+}
+
 void Renderer::Record(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, ID3D12Resource*) {
   D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsvHeap_->GetCPUDescriptorHandleForHeapStart();
   cl->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
@@ -676,16 +823,34 @@ void Renderer::Record(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE
   cl->RSSetScissorRects(1, &sc);
   cl->SetGraphicsRootSignature(rootSig_.Get());
 
+  {
+    ID3D12DescriptorHeap* heaps[] = {srvHeap_.Get()};
+    cl->SetDescriptorHeaps(1, heaps);
+    EnsureImage(cl, white_);  // slot 0
+  }
+  const auto gpuAt = [&](uint32_t slot) { D3D12_GPU_DESCRIPTOR_HANDLE h = srvHeap_->GetGPUDescriptorHandleForHeapStart(); h.ptr += (UINT64)slot * srvInc_; return h; };
+  cl->SetGraphicsRootDescriptorTable(1, gpuAt(0));
+  cl->SetGraphicsRootDescriptorTable(2, gpuAt(0));
   XMFLOAT3 eye = cam_.Eye();
   Cb cb{};
   XMStoreFloat4x4(&cb.vp, ViewProj());
   XMStoreFloat4x4(&cb.model, XMMatrixIdentity());
   cb.color = {1, 1, 1, 1};
   cb.misc = {eye.x, eye.y, eye.z, 45.f};
-  auto push = [&](const XMMATRIX& model, XMFLOAT4 color, float selected) {
+  auto push = [&](const XMMATRIX& model, XMFLOAT4 color, float selected, const SurfaceMat* sm = nullptr) {
     XMStoreFloat4x4(&cb.model, model);
     cb.color = color;
     cb.misc2 = {0, selected, 0, 0};
+    cb.tA = cb.tB = cb.m1 = cb.m2 = {0, 0, 0, 0};
+    if (sm && sm->use) {
+      const uint32_t fl = 1u | (sm->img[0] ? 2u : 0u) | (sm->hasB ? 4u : 0u) | (sm->multiply ? 8u : 0u) | (sm->hasB && sm->img[1] ? 16u : 0u);
+      cb.tA = {sm->tint[0][0], sm->tint[0][1], sm->tint[0][2], (float)fl};
+      cb.tB = {sm->tint[1][0], sm->tint[1][1], sm->tint[1][2], sm->mix};
+      cb.m1 = {sm->roughness, sm->metallic, sm->tiling[0][0], sm->tiling[0][1]};
+      cb.m2 = {sm->tiling[1][0], sm->tiling[1][1], 0, 0};
+      cl->SetGraphicsRootDescriptorTable(1, gpuAt(sm->img[0] ? EnsureImage(cl, sm->img[0]) : 0));
+      cl->SetGraphicsRootDescriptorTable(2, gpuAt(sm->hasB && sm->img[1] ? EnsureImage(cl, sm->img[1]) : 0));
+    }
     cl->SetGraphicsRoot32BitConstants(0, sizeof(Cb) / 4, &cb, 0);
   };
 
@@ -719,7 +884,7 @@ void Renderer::Record(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE
     D3D12_INDEX_BUFFER_VIEW iv{g.ib->GetGPUVirtualAddress(), g.n * 2, DXGI_FORMAT_R16_UINT};
     cl->IASetVertexBuffers(0, 1, &mv);
     cl->IASetIndexBuffer(&iv);
-    push(modelOf(o, true), {o.color.x, o.color.y, o.color.z, 1}, o.id == selected_ ? 1.f : 0.f);
+    push(modelOf(o, true), {o.color.x, o.color.y, o.color.z, 1}, o.id == selected_ ? 1.f : 0.f, &o.mat);
     cl->DrawIndexedInstanced(g.n, 1, 0, 0, 0);
   }
 
@@ -734,7 +899,7 @@ void Renderer::Record(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE
     cl->IASetIndexBuffer(&iv);
     const XMMATRIX mm = modelOf(o, true);
     for (const auto& sub : o.mesh->subsets) {
-      push(mm, {sub.color[0] * o.color.x, sub.color[1] * o.color.y, sub.color[2] * o.color.z, 1}, o.id == selected_ ? 1.f : 0.f);
+      push(mm, {sub.color[0] * o.color.x, sub.color[1] * o.color.y, sub.color[2] * o.color.z, 1}, o.id == selected_ ? 1.f : 0.f, &o.mat);
       cl->DrawIndexedInstanced(sub.count, 1, sub.first, 0, 0);
     }
   }
@@ -815,6 +980,7 @@ void Renderer::RenderFrame() {
       }
     }
   }
+  uploads_[slot].clear();  // the frame that used these staging buffers has completed
   alloc_[slot]->Reset();
   list_->Reset(alloc_[slot].Get(), nullptr);
 
