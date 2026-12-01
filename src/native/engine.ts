@@ -112,7 +112,7 @@ export const docCommand = async (type: string, payload: object = {}, expectedRev
 };
 
 /** scene.import: parsed off the UI thread; resolves when the document has merged the staged file in one transaction. */
-export const importMesh = async (path: string, opts: {unitScale?: number; upAxis?: 'Y' | 'Z'; translation?: V3} = {}): Promise<DocResponse> => {
+export const importMesh = async (path: string, opts: {unitScale?: number; upAxis?: 'Y' | 'Z'; translation?: V3; placement?: 'origin' | 'beside'} = {}): Promise<DocResponse> => {
   await docState();
   return JSON.parse(await raw!.docCommandAsync(JSON.stringify({apiVersion: 1, requestId: `import-${Date.now()}`, type: 'scene.import', payload: {path, ...opts}, expectedRevision: knownRevision})));
 };

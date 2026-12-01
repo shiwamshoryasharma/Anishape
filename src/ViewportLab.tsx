@@ -87,7 +87,7 @@ export default function ViewportLab() {
   const doImportPath = async (path: string) => {
     setBusy(`Importing ${path.split(/[\\/]/).pop()}…`);
     try {
-      const r = await importMesh(path);
+      const r = await importMesh(path, {placement: 'beside'});  // never lands inside what is already in the scene
       if (r.ok) {
         const w = (r.diagnostics as {message: string}[]).length;
         push(`imported ${r.result.format.toUpperCase()}: ${r.result.triangles.toLocaleString()} triangles${w ? `, ${w} warning(s)` : ''}`);

@@ -462,6 +462,38 @@ bool DocumentService::Dispatch(const Request& r, Ctx& c, Response&) {
     Vec3 base;
     if (p.Has("translation") && !ReadV3(p["translation"], &base)) return err("VALIDATION_ERROR", "translation must be 3 finite numbers");
     const io::StagedImport& st = *c.staged;
+    const std::string placement = p["placement"].IsString() ? p["placement"].AsString() : "origin";
+    if (placement != "origin" && placement != "beside") return err("VALIDATION_ERROR", "placement must be \"origin\" or \"beside\"");
+    if (placement == "beside" && !doc_.nodes.empty()) {
+      // Import without collisions: move the imported group along +X so its bounds start just past everything already in the scene.
+      auto corners = [](const double lo[3], const double hi[3], auto&& visit) {
+        for (int k = 0; k < 8; ++k) visit(Vec3{(k & 1) ? hi[0] : lo[0], (k & 2) ? hi[1] : lo[1], (k & 4) ? hi[2] : lo[2]});
+      };
+      double exMax = -1e30;
+      for (const auto& n : doc_.nodes) {
+        const Transform w = doc_.WorldOf(n.id);
+        double lo[3], hi[3];
+        if (n.kind == Kind::Mesh || n.kind == Kind::Part) {
+          auto it = doc_.assets.find(n.asset);
+          if (it == doc_.assets.end()) continue;
+          const double sc[3] = {n.scale.x, n.scale.y, n.scale.z};
+          for (int k = 0; k < 3; ++k) { lo[k] = it->second->boundsMin[k] * sc[k]; hi[k] = it->second->boundsMax[k] * sc[k]; }
+        } else {
+          const double half = n.kind == Kind::Frame ? 0.15 : 0.5;
+          const double sc[3] = {n.kind == Kind::Frame ? 1 : n.scale.x, n.kind == Kind::Frame ? 1 : n.scale.y, n.kind == Kind::Frame ? 1 : n.scale.z};
+          for (int k = 0; k < 3; ++k) { lo[k] = -half * sc[k]; hi[k] = half * sc[k]; }
+        }
+        corners(lo, hi, [&](Vec3 q) { exMax = std::max(exMax, w.t.x + Rotate(w.q, q).x); });
+      }
+      double stMin = 1e30;
+      for (const auto& sn : st.nodes) {
+        if (sn.asset < 0) continue;
+        const auto& a = *st.assets[(size_t)sn.asset];
+        double lo[3] = {a.boundsMin[0], a.boundsMin[1], a.boundsMin[2]}, hi[3] = {a.boundsMax[0], a.boundsMax[1], a.boundsMax[2]};
+        corners(lo, hi, [&](Vec3 q) { stMin = std::min(stMin, sn.translation.x + Rotate(sn.rotation, q).x); });
+      }
+      if (exMax > -1e29 && stMin < 1e29) base.x += exMax + 0.1 - stMin;  // 10 cm gap
+    }
     const std::string file8 = p["path"].AsString();
     const std::filesystem::path fp{std::u8string(file8.begin(), file8.end())};
     if (st.nodes.size() > 5000) return err("IMPORT_FAILED", "the file contains " + std::to_string(st.nodes.size()) + " mesh instances (limit 5000)");

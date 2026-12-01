@@ -388,6 +388,17 @@ int main() {
     CHECK(r2.ok && s.Snapshot()->nodes.size() == 2 && s.Snapshot()->assets.size() == 1, "importing the same file again reuses the asset (content-addressed)");
     CHECK(std::abs(s.Snapshot()->nodes[1].translation.x - 5.0) < 1e-9, "translation option places the second copy");
 
+    {  // collision-free placement: "beside" starts the new group just past everything already in the scene
+      DocumentService pl;
+      Create(pl, "box", Json::MakeObject().Set("name", "existing").Set("scale", V(2, 2, 2)).Set("translation", V(1, 0, 1)));  // spans x in [0, 2]
+      auto beside = pl.Execute(Req(pl, "scene.import", Json::MakeObject().Set("path", stlPath.string()).Set("placement", "beside")));
+      const auto& nd = pl.Snapshot()->nodes.back();
+      const double minX = nd.translation.x + pl.Snapshot()->assets.at(nd.asset)->boundsMin[0];
+      CHECK(beside.ok && minX > 2.0 && minX < 2.3, "placement \"beside\" puts the imported mesh past the existing box (10 cm gap), not inside it");
+      auto atOrigin = pl.Execute(Req(pl, "scene.import", Json::MakeObject().Set("path", stlPath.string())));
+      CHECK(atOrigin.ok && std::abs(pl.Snapshot()->nodes.back().translation.x) < 1e-9, "the default placement is the origin (unchanged behaviour)");
+      CHECK(!pl.Execute(Req(pl, "scene.import", Json::MakeObject().Set("path", stlPath.string()).Set("placement", "nowhere"))).ok, "unknown placement refused");
+    }
     const auto before = s.Snapshot()->Hash();
     const uint64_t revBefore = s.Revision();
     auto bad = s.Execute(Req(s, "scene.import", Json::MakeObject().Set("path", (dir / "missing.stl").string())));

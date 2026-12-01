@@ -5,7 +5,7 @@
 # Safety: before EVERY injected event the foreground window must belong to the app process and, for mouse events, the
 # window under the cursor must too; otherwise the run aborts without injecting. Run it while you are not typing elsewhere.
 # Needs Windows PowerShell 5.1 (UI Automation assemblies):  powershell.exe -ExecutionPolicy Bypass -File tools\test-input.ps1
-param([string]$AppDir = (Join-Path (Split-Path $PSScriptRoot -Parent) 'dist\Anishape-win-x64'), [switch]$SkipRecovery)
+param([string]$AppDir = (Join-Path (Split-Path $PSScriptRoot -Parent) 'dist\Anishape-win-x64'), [switch]$SkipRecovery, [string]$EvidencePng = '')
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'test-env.ps1')
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
@@ -452,6 +452,26 @@ try {
     $s = WaitState { param($s) $s.doc.nodes.Count -eq $cnt -and $s.doc.dirty } 6000
     Check 'Restore brings back the unsaved node (project dirty)' ($script:ok) ("nodes=$($s.doc.nodes.Count) expected $cnt")
   }
+  # ---- optional evidence screenshot: a real robot body (317k triangles, 10 materials) alone in a fresh project
+  if ($EvidencePng) {
+    $body = Join-Path (Split-Path $PSScriptRoot -Parent) 'geometry-testing-files\AMR\meshes\body\body.dae'
+    if (Test-Path $body) {
+      [void](UiaClick 'New')
+      $null = WaitState { param($s) $null -ne (Uia 'Discard') } 3000
+      [void](UiaClick 'Discard')
+      $s = WaitState { param($s) $s.doc.nodes.Count -eq 0 }
+      [void](UiaClick ('Import' + [char]0x2026))
+      $dlg = [IntPtr]::Zero
+      for ($i = 0; $i -lt 40 -and $dlg -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 250; $dlg = [Inp]::FindDialog() }
+      if ($dlg -ne [IntPtr]::Zero) { [Inp]::FocusDialog($dlg); [Inp]::TypeText($body); [Inp]::Tap(0x0D) }
+      $s = WaitState { param($s) $s.doc.nodes.Count -ge 1 -and $s.tel.objects -eq $s.doc.nodes.Count } 60000
+      Check 'a real 317k-triangle robot body (AMR body.dae) imports and renders' ($script:ok) ("nodes=$($s.doc.nodes.Count); frame ms cpu=$($s.tel.cpuFrameMs) gpu=$($s.tel.gpuFrameMs); VRAM MB=$($s.tel.vramUsedMB)")
+      $c0 = Scr $s 14 14; [Inp]::Click($c0[0], $c0[1]); Start-Sleep -Milliseconds 300
+      [Inp]::Tap(0x46); Start-Sleep -Milliseconds 1500
+      try { $b = New-Object Drawing.Bitmap ([Inp]::ScreenW()), ([Inp]::ScreenH()); $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $b.Save($EvidencePng); $g.Dispose(); $b.Dispose() } catch {}
+    }
+  }
+
 } catch {
   Check 'harness ran to completion' $false $_.Exception.Message
 } finally {
