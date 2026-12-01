@@ -310,6 +310,61 @@ try {
     $s = WaitState { param($s) $s.doc.nodes.Count -gt $n1 }
   } else { Check 'real DAE available for the import test' $true 'geometry-testing-files not present; skipped' }
 
+  # ---- parametric CAD part: create, pick, edit a dimension, reject an invalid edit, undo, export STEP, import STEP
+  $s = State; $n2 = $s.doc.nodes.Count
+  $okb = UiaClick 'Part'
+  $s = WaitState { param($s) $s.doc.nodes.Count -eq $n2 + 1 -and $s.tel.objects -eq $n2 + 1 } 10000
+  $part = $s.doc.nodes | Where-Object { $_.kind -eq 'part' } | Select-Object -First 1
+  Check 'clicking Part creates a parametric plate (feature stored, mesh rendered)' ($okb -and $script:ok -and $null -ne $part -and $part.feature.depth -eq 0.01) ("nodes $n2 -> $($s.doc.nodes.Count), objects $($s.tel.objects)")
+  if ($part) {
+    $p = Obj $s $part.name; [Inp]::Click($p[0], $p[1])
+    $s = WaitState { param($s) $s.doc.selection.Count -eq 1 -and $s.doc.selection[0] -eq $part.id }
+    Check 'a real click on the part picks it' ($script:ok)
+    $asset0 = (Node $s $part.name).asset; $uCad = $s.doc.undoDepth
+    $f = Uia 'Depth D'
+    if ($f) {
+      $r = $f.Current.BoundingRectangle; [Inp]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
+      [Inp]::Chord(0x11, 0x41); [Inp]::TypeText('25'); [Inp]::Tap(0x0D)
+      $s = WaitState { param($s) $n = $s.doc.nodes | Where-Object { $_.id -eq $part.id }; [Math]::Abs($n.feature.depth - 0.025) -lt 1e-9 } 8000
+      $n = Node $s $part.name
+      Check 'typing 25 into Depth rebuilds the part (new geometry, one undo step)' ($script:ok -and $n.asset -ne $asset0 -and $s.doc.undoDepth -eq $uCad + 1) ("depth=$($n.feature.depth) asset changed=$($n.asset -ne $asset0)")
+      $sz = $s.doc.assets | Where-Object { $_.id -eq $n.asset } | Select-Object -First 1
+      Check 'the rebuilt mesh is 40 x 20 x 25 mm' ($null -ne $sz -and [Math]::Abs(($sz.boundsMax[2] - $sz.boundsMin[2]) - 0.025) -lt 1e-6 -and [Math]::Abs(($sz.boundsMax[0] - $sz.boundsMin[0]) - 0.040) -lt 1e-6)
+      $assetAfter = $n.asset; $uAfter = $s.doc.undoDepth
+      $f = Uia 'Width W'
+      $r = $f.Current.BoundingRectangle; [Inp]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
+      [Inp]::Chord(0x11, 0x41); [Inp]::TypeText('-5'); [Inp]::Tap(0x0D)
+      $rej = WaitState { param($s) $null -ne (Uia 'Rejected edit') } 5000
+      $s = State; $n = Node $s $part.name
+      Check 'an invalid width (-5 mm) is rejected with a message and the part is unchanged' ($script:ok -and $n.asset -eq $assetAfter -and $s.doc.undoDepth -eq $uAfter) "asset unchanged=$($n.asset -eq $assetAfter)"
+      $c0 = Scr $s 14 14; [Inp]::Click($c0[0], $c0[1])
+      [Inp]::Chord(0x11, 0x5A)
+      $s = WaitState { param($s) $n = $s.doc.nodes | Where-Object { $_.id -eq $part.id }; $n.asset -eq $asset0 }
+      Check 'Ctrl+Z restores the 10 mm part exactly' ($script:ok -and (Node $s $part.name).feature.depth -eq 0.01)
+    } else { Check 'Depth field is reachable' $false 'element not found' }
+    [void](UiaClick ('Outliner ' + $part.name))  # the corner click above cleared the selection
+    $s = WaitState { param($s) $s.doc.selection.Count -eq 1 -and $s.doc.selection[0] -eq $part.id }
+    $stepOut = Join-Path $env:TEMP 'anishape-input-plate.step'
+    Remove-Item $stepOut -ErrorAction SilentlyContinue
+    $okb = UiaClick ('Export STEP' + [char]0x2026)
+    $dlg = [IntPtr]::Zero
+    for ($i = 0; $i -lt 40 -and $dlg -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 250; $dlg = [Inp]::FindDialog() }
+    if ($dlg -ne [IntPtr]::Zero) { [Inp]::FocusDialog($dlg); [Inp]::TypeText($stepOut); [Inp]::Tap(0x0D) }
+    for ($i = 0; $i -lt 40 -and -not (Test-Path $stepOut); $i++) { Start-Sleep -Milliseconds 250 }
+    $hdr = if (Test-Path $stepOut) { -join [char[]](Get-Content $stepOut -Encoding Byte -TotalCount 13) } else { '' }
+    Check 'Export STEP... through the native Save dialog writes a valid STEP file' ($okb -and (Test-Path $stepOut) -and $hdr -eq 'ISO-10303-21;') ("size=$(if (Test-Path $stepOut) { (Get-Item $stepOut).Length } else { 0 })")
+    $s = State; $n3 = $s.doc.nodes.Count
+    [void](UiaClick ('Import' + [char]0x2026))
+    $dlg = [IntPtr]::Zero
+    for ($i = 0; $i -lt 40 -and $dlg -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 250; $dlg = [Inp]::FindDialog() }
+    if ($dlg -ne [IntPtr]::Zero) { [Inp]::FocusDialog($dlg); [Inp]::TypeText($stepOut); [Inp]::Tap(0x0D) }
+    $s = WaitState { param($s) $s.doc.nodes.Count -eq $n3 + 1 -and $s.tel.objects -eq $n3 + 1 } 15000
+    $stepNode = $s.doc.nodes | Where-Object { $_.kind -eq 'mesh' -and ($s.doc.assets | Where-Object { $_.id -eq $_.asset }) } | Select-Object -Last 1
+    $sa = $s.doc.assets | Where-Object { $_.format -eq 'step' } | Select-Object -First 1
+    Check 'the exported STEP re-imports through the Import dialog (mesh node, format step, 40 x 20 x 10 mm)' ($script:ok -and $null -ne $sa -and [Math]::Abs(($sa.boundsMax[0] - $sa.boundsMin[0]) - 0.040) -lt 1e-6 -and [Math]::Abs(($sa.boundsMax[2] - $sa.boundsMin[2]) - 0.010) -lt 1e-6) "nodes $n3 -> $($s.doc.nodes.Count)"
+    Remove-Item $stepOut -ErrorAction SilentlyContinue
+  }
+
   # ---- toolbar buttons and inspector fields (real clicks via UI Automation coordinates)
   $n0 = $s.doc.nodes.Count
   $okb = UiaClick 'Box'

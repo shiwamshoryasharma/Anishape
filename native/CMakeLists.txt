@@ -60,3 +60,6 @@ if(EXISTS "${ANISHAPE_OCCT_ROOT}/include/opencascade")
 else()
   message(STATUS "OCCT not found at ${ANISHAPE_OCCT_ROOT}: CAD targets skipped")
 endif()
+
+add_executable(project_info tests/project_info.cpp)
+target_link_libraries(project_info PRIVATE anishape_persistence anishape_core)

@@ -7,7 +7,7 @@ import AnishapeViewport from './native/AnishapeViewportNativeComponent';
 import {
   AdapterInfo, DocNode, DocState, DocumentEvent, RecoveryItem, ViewportEvent, ViewportTelemetry, autosaveNow, command, docCommand, docState, getAdapters,
   getTelemetry, launchArgs, nativeAvailable, onDocumentEvent, onViewportEvent, projectNew, projectOpen, projectSave, quitApp, recoveryDiscard, recoveryList,
-  recoveryRestore, importMesh, pickMeshFile, tempDir, testMinimizeRestore, viewportProbe, windowGeometry, writeReport,
+  recoveryRestore, importMesh, pickMeshFile, pickExportFile, cadAvailable, Feature, tempDir, testMinimizeRestore, viewportProbe, windowGeometry, writeReport,
 } from './native/engine';
 import {C} from './theme';
 import {Btn, Chip, NumField, Row, Section} from './ui';
@@ -37,6 +37,8 @@ export default function ViewportLab() {
   const [local, setLocal] = useState(false);
   const [recovery, setRecovery] = useState<RecoveryItem[]>([]);
   const [busy, setBusy] = useState('');
+  const [cad, setCad] = useState(false);
+  const [rejected, setRejected] = useState<string[]>([]);
   const [confirm, setConfirm] = useState<null | {kind: 'delete'; id: string; dependents: number} | {kind: 'discard'; next: 'new' | 'open'}>(null);
   const waiters = useRef<((e: ViewportEvent) => void)[]>([]);
   const vpRef = useRef<View>(null);
@@ -48,6 +50,7 @@ export default function ViewportLab() {
 
   useEffect(() => {
     getAdapters().then(setAdapters);
+    cadAvailable().then(setCad).catch(() => {});
     refresh();
     recoveryList().then(setRecovery).catch(() => {});
     const offV = onViewportEvent((e: ViewportEvent) => {
@@ -94,6 +97,33 @@ export default function ViewportLab() {
     } finally { setBusy(''); refresh(); }
   };
   const doImport = async () => { const p = await pickMeshFile(); if (p.ok && p.path) { await doImportPath(p.path); } };
+  const defaultPlate: Feature = {
+    type: 'extrude', depth: 0.01,
+    sketch: {plane: 'XY', profiles: [{kind: 'rect', x: 0, y: 0, w: 0.04, h: 0.02}, {kind: 'circle', cx: 0.02, cy: 0.01, r: 0.004, hole: true}]},
+  };
+  const addPart = async () => {
+    const r = await docCommand('geometry.extrude.create', {name: 'Plate', feature: defaultPlate, translation: [doc && doc.nodes.length ? Math.max(...doc.nodes.map(n => n.translation[0])) + 0.6 : 0, 0, 0]});  // beside what is already there
+    if (r.ok) { setRejected([]); command(ID, {type: 'viewport.frame'}); } else { reject(r); }
+  };
+  const reject = (r: {error?: {message: string; details?: any}}) => {
+    const diags: {message: string; entity: string}[] = r.error?.details?.diagnostics ?? [];
+    setRejected(diags.length ? diags.map(d => `${d.entity}: ${d.message}`) : [r.error?.message ?? 'rejected']);
+  };
+  /** Edits one parameter of the selected part: the whole feature is rebuilt natively, or rejected with exact diagnostics. */
+  const editFeature = async (mut: (f: Feature) => void) => {
+    if (!sel?.feature) { return; }
+    const f: Feature = JSON.parse(JSON.stringify(sel.feature));
+    mut(f);
+    const r = await docCommand('geometry.feature.update', {id: sel.id, feature: f});
+    if (r.ok) { setRejected([]); } else { reject(r); }
+  };
+  const exportAs = async (kind: 2 | 3) => {
+    if (!sel) { return; }
+    const p = await pickExportFile(kind, `${sel.name}.${kind === 2 ? 'step' : 'stl'}`);
+    if (!p.ok || !p.path) { return; }
+    const r = await docCommand(kind === 2 ? 'geometry.exportStep' : 'geometry.exportStl', {id: sel.id, path: p.path, unit: 'mm'});
+    push(r.ok ? `exported ${p.path}` : `export failed: ${r.error?.message}`);
+  };
   const doNew = async () => { await projectNew(); refresh(); };
   const doOpen = async () => { const r = await projectOpen(''); if (!r.ok && !r.cancelled) { push(`open failed: ${r.error}`); } refresh(); };
 
@@ -346,6 +376,7 @@ export default function ViewportLab() {
         <Btn compact label="Save" onPress={() => save(false)} />
         <Btn compact label="Save as…" onPress={() => save(true)} />
         <Btn compact label="Import…" onPress={doImport} />
+        {cad ? <Btn compact label="Part" onPress={addPart} /> : null}
         <Btn compact label="Undo" disabled={!doc || doc.undoDepth === 0} onPress={() => cmd('history.undo')} />
         <Btn compact label="Redo" disabled={!doc || doc.redoDepth === 0} onPress={() => cmd('history.redo')} />
         <Btn compact label="Box" onPress={() => add('box')} />
@@ -393,7 +424,7 @@ export default function ViewportLab() {
               <Pressable key={n.id} accessibilityRole="button" accessibilityLabel={`Outliner ${n.name}`} onPress={() => cmd('scene.select', {ids: [n.id]})}
                 style={{height: 30, justifyContent: 'center', paddingLeft: 8 + depth * 14, borderRadius: 7, borderWidth: 1,
                   backgroundColor: doc?.selection[0] === n.id ? C.accent + '1c' : 'transparent', borderColor: doc?.selection[0] === n.id ? C.accent + '66' : 'transparent'}}>
-                <Text numberOfLines={1} style={{color: doc?.selection[0] === n.id ? C.text : C.dim, fontSize: 12.5}}>{n.kind === 'frame' ? '◇' : n.kind === 'mesh' ? '▲' : n.kind === 'sphere' ? '●' : n.kind === 'cylinder' ? '▮' : '■'}  {n.name}</Text>
+                <Text numberOfLines={1} style={{color: doc?.selection[0] === n.id ? C.text : C.dim, fontSize: 12.5}}>{n.kind === 'frame' ? '◇' : n.kind === 'part' ? '⬢' : n.kind === 'mesh' ? '▲' : n.kind === 'sphere' ? '●' : n.kind === 'cylinder' ? '▮' : '■'}  {n.name}</Text>
               </Pressable>
             ))}
           </ScrollView>
@@ -410,7 +441,44 @@ export default function ViewportLab() {
                 style={{height: 30, borderRadius: 8, borderWidth: 1, borderColor: C.line, backgroundColor: '#ffffff08', color: C.text, paddingHorizontal: 10, paddingVertical: 0, fontSize: 13}} />
               <Row><Chip text={sel.kind} color={C.accent} />{sel.parent ? <Chip text="child" color={C.accent2} /> : null}</Row>
             </Section>
-            {sel.kind === 'mesh' && (() => {
+            {sel.kind === 'part' && sel.feature && (() => {
+              const f = sel.feature as Feature;
+              const mm = (v: number) => Math.round(v * 1e5) / 100;  // metres -> millimetres, 0.01 mm resolution
+              const rect = f.sketch.profiles.find(p => p.kind === 'rect' && !p.hole) as Extract<Feature['sketch']['profiles'][number], {kind: 'rect'}> | undefined;
+              const hole = f.sketch.profiles.find(p => p.kind === 'circle' && p.hole) as Extract<Feature['sketch']['profiles'][number], {kind: 'circle'}> | undefined;
+              return (<>
+                <Section title="Feature tree">
+                  <Text style={{color: C.text, fontSize: 12}}>▸ Sketch · plane {f.sketch.plane}</Text>
+                  {f.sketch.profiles.map((p, i) => (
+                    <Text key={i} style={{color: C.dim, fontSize: 11.5, paddingLeft: 14}}>
+                      {p.kind === 'rect' ? `▭ Rectangle ${mm(p.w)} × ${mm(p.h)} mm` : p.kind === 'circle' ? `○ Circle Ø${mm(p.r * 2)} mm` : `⬡ Polygon, ${p.points.length} points`}{p.hole ? '  (hole)' : ''}
+                    </Text>
+                  ))}
+                  <Text style={{color: C.text, fontSize: 12}}>▸ Extrude · {mm(f.depth)} mm{f.symmetric ? ' (symmetric)' : ''}</Text>
+                </Section>
+                <Section title="Dimensions (mm)">
+                  {rect ? <Row>
+                    <NumField group="Width" label="W" value={mm(rect.w)} onCommit={v => editFeature(g => { (g.sketch.profiles.find(p => p.kind === 'rect' && !p.hole) as any).w = v / 1000; })} />
+                    <NumField group="Height" label="H" value={mm(rect.h)} onCommit={v => editFeature(g => { (g.sketch.profiles.find(p => p.kind === 'rect' && !p.hole) as any).h = v / 1000; })} />
+                  </Row> : null}
+                  <Row>
+                    <NumField group="Depth" label="D" value={mm(f.depth)} onCommit={v => editFeature(g => { g.depth = v / 1000; })} />
+                    {hole ? <NumField group="Hole diameter" label="Ø" value={mm(hole.r * 2)} onCommit={v => editFeature(g => { (g.sketch.profiles.find(p => p.kind === 'circle' && p.hole) as any).r = v / 2000; })} /> : null}
+                  </Row>
+                  {rejected.length > 0 && (
+                    <View accessible accessibilityLabel="Rejected edit" accessibilityRole="alert" style={{padding: 8, borderRadius: 8, borderWidth: 1, borderColor: C.bad + '88', backgroundColor: C.bad + '14', gap: 2}}>
+                      <Text style={{color: C.bad, fontSize: 11.5, fontWeight: '700'}}>Edit rejected - the part is unchanged</Text>
+                      {rejected.map((m, i) => <Text key={i} style={{color: C.text, fontSize: 11.5}}>{m}</Text>)}
+                    </View>
+                  )}
+                  <Row>
+                    <Btn compact label="Export STEP…" onPress={() => exportAs(2)} />
+                    <Btn compact label="Export STL…" onPress={() => exportAs(3)} />
+                  </Row>
+                </Section>
+              </>);
+            })()}
+            {(sel.kind === 'mesh' || sel.kind === 'part') && (() => {
               const a = doc?.assets?.find(x => x.id === sel.asset);
               return a ? (
                 <Section title="Mesh">

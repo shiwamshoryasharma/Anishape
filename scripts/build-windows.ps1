@@ -36,6 +36,9 @@ $out = "dist/Anishape-win-x64"
 Remove-Item $out -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $out | Out-Null
 Copy-Item windows/x64/Release/* $out -Recurse -Exclude *.pdb
+# OpenCascade runtime (LGPL-2.1 with the OCCT exception, dynamically linked) and its dependencies, when the CAD kernel was built in
+$occtBin = Join-Path (Split-Path $root -Parent) 'deps\installed\x64-windows-release\bin'
+if (Test-Path $occtBin) { Get-ChildItem $occtBin -Filter *.dll | Copy-Item -Destination $out }
 Remove-Item "$out/sourcemaps" -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$out/engine" | Out-Null
 Copy-Item engine/target/release/anishape-engine.exe "$out/engine/"

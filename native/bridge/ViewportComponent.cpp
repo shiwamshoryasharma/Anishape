@@ -603,6 +603,20 @@ struct AnishapeEngineModule {
     std::thread([p = std::move(p)]() mutable { p.Resolve(PickMeshFile()); }).detach();  // shows a dialog
   }
 
+  REACT_METHOD(PickExportFileM, L"pickExportFile")
+  void PickExportFileM(int kind, std::string suggested, rn::ReactPromise<std::string>&& p) noexcept {
+    std::thread([p = std::move(p), kind, suggested]() mutable { p.Resolve(PickExportFile(kind, suggested)); }).detach();
+  }
+
+  REACT_METHOD(CadAvailableM, L"cadAvailable")
+  void CadAvailableM(rn::ReactPromise<bool>&& p) noexcept {
+#ifdef ANISHAPE_CAD
+    p.Resolve(true);
+#else
+    p.Resolve(false);
+#endif
+  }
+
   REACT_METHOD(AutosaveNowM, L"autosaveNow")
   void AutosaveNowM(rn::ReactPromise<std::string>&& p) noexcept { p.Resolve(AutosaveNow()); }
 

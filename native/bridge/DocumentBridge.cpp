@@ -16,12 +16,43 @@
 
 namespace fs = std::filesystem;
 
+#ifdef ANISHAPE_CAD
+#include "../cad/Cad.h"
+#endif
+
 namespace anishape::bridge {
 
 using core::Json;
 
+#ifdef ANISHAPE_CAD
+static void InstallCadHooks(core::DocumentService& d) {
+  auto outcome = [](cad::BuildResult&& b, bool withProps) {
+    core::CadOutcome o;
+    o.ok = b.ok;
+    o.mesh = std::move(b.mesh);
+    for (auto& x : b.diagnostics) o.diagnostics.push_back({x.severity, x.message, x.entity});
+    if (b.ok && withProps) {
+      o.props = Json::MakeObject().Set("volume", b.props.volume).Set("area", b.props.area)
+                    .Set("boundsMin", Json(Json::Array{b.props.boundsMin[0], b.props.boundsMin[1], b.props.boundsMin[2]}))
+                    .Set("boundsMax", Json(Json::Array{b.props.boundsMax[0], b.props.boundsMax[1], b.props.boundsMax[2]}));
+    }
+    return o;
+  };
+  d.cadBuild = [outcome](const Json& f, const std::string& n) { return outcome(cad::Build(f, n), true); };
+  d.cadExportStep = [](const Json& f, const std::string& p, std::string* e) { return cad::ExportStep(f, p, e); };
+  d.cadImportStep = [outcome](const std::string& p) { return outcome(cad::ImportStep(p), false); };
+}
+#endif
+
 core::DocumentService& Doc() {
   static core::DocumentService d;
+  static const bool hooked = [] {
+#ifdef ANISHAPE_CAD
+    InstallCadHooks(d);
+#endif
+    return true;
+  }();
+  (void)hooked;
   return d;
 }
 
@@ -53,10 +84,10 @@ std::string Ok(Json extra = Json::MakeObject()) { return extra.Set("ok", true).D
 void SetPath(const std::string& p) { std::lock_guard l(g_pathMu); g_path = p; }
 
 /// Native Open/Save dialog on its own STA thread. Returns "" when cancelled.
-std::string PickPath(bool save, const std::string& suggested, bool meshes = false) {
+std::string PickPath(bool save, const std::string& suggested, int kind = 0) {
   std::promise<std::string> pr;
   auto fut = pr.get_future();
-  std::thread([&pr, save, suggested, meshes] {
+  std::thread([&pr, save, suggested, kind] {
     std::string result;
     if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
       IFileDialog* dlg = nullptr;
@@ -65,8 +96,12 @@ std::string PickPath(bool save, const std::string& suggested, bool meshes = fals
         dlg->GetOptions(&opts);
         dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | (save ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST));
         COMDLG_FILTERSPEC projectSpec[] = {{L"Anishape project (*.anishape)", L"*.anishape"}};
-        COMDLG_FILTERSPEC meshSpec[] = {{L"3D models (*.stl;*.obj;*.gltf;*.glb;*.dae)", L"*.stl;*.obj;*.gltf;*.glb;*.dae"}, {L"All files", L"*.*"}};
-        if (meshes) dlg->SetFileTypes(2, meshSpec);
+        COMDLG_FILTERSPEC meshSpec[] = {{L"3D models (*.stl;*.obj;*.gltf;*.glb;*.dae;*.step;*.stp)", L"*.stl;*.obj;*.gltf;*.glb;*.dae;*.step;*.stp"}, {L"All files", L"*.*"}};
+        COMDLG_FILTERSPEC stepSpec[] = {{L"STEP (*.step)", L"*.step;*.stp"}};
+        COMDLG_FILTERSPEC stlSpec[] = {{L"STL (*.stl)", L"*.stl"}};
+        if (kind == 1) dlg->SetFileTypes(2, meshSpec);
+        else if (kind == 2) { dlg->SetFileTypes(1, stepSpec); dlg->SetDefaultExtension(L"step"); }
+        else if (kind == 3) { dlg->SetFileTypes(1, stlSpec); dlg->SetDefaultExtension(L"stl"); }
         else { dlg->SetFileTypes(1, projectSpec); dlg->SetDefaultExtension(L"anishape"); }
         if (save && !suggested.empty()) dlg->SetFileName(Wide(suggested).c_str());
         HWND owner = FindWindowW(nullptr, L"Anishape");
@@ -92,8 +127,13 @@ std::atomic<bool> g_autosaveStarted{false};
 
 std::string CurrentProjectPath() { std::lock_guard l(g_pathMu); return g_path; }
 
+std::string PickExportFile(int kind, const std::string& suggested) {
+  const std::string p = PickPath(true, suggested, kind);
+  return p.empty() ? Fail("cancelled", true) : Ok(Json::MakeObject().Set("path", p));
+}
+
 std::string PickMeshFile() {
-  const std::string p = PickPath(false, "", true);
+  const std::string p = PickPath(false, "", 1);
   return p.empty() ? Fail("cancelled", true) : Ok(Json::MakeObject().Set("path", p));
 }
 

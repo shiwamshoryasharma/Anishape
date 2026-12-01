@@ -12,6 +12,8 @@ type Raw = {
   projectOpen(path: string): Promise<string>;
   projectSave(path: string, saveAs: boolean): Promise<string>;
   pickMeshFile(): Promise<string>;
+  pickExportFile(kind: number, suggested: string): Promise<string>;
+  cadAvailable(): Promise<boolean>;
   autosaveNow(): Promise<string>;
   recoveryList(): Promise<string>;
   recoveryRestore(file: string): Promise<string>;
@@ -60,9 +62,16 @@ export const onViewportEvent = (cb: (e: ViewportEvent) => void) => {
 // ---------------------------------------------------------------- document (versioned command API, see docs/api)
 export type V3 = [number, number, number];
 export type DocNode = {
-  id: string; name: string; parent: string | null; kind: 'box' | 'cylinder' | 'sphere' | 'frame' | 'mesh'; asset?: string;
+  id: string; name: string; parent: string | null; kind: 'box' | 'cylinder' | 'sphere' | 'frame' | 'mesh' | 'part'; asset?: string; feature?: Feature;
   translation: V3; rotation: [number, number, number, number]; scale: V3; color: V3; roughness: number; metallic: number;
 };
+/** Parametric part (see native/cad/Cad.h): sketch profiles extruded along the plane normal. Lengths in metres. */
+export type Profile =
+  | {kind: 'rect'; x: number; y: number; w: number; h: number; hole?: boolean}
+  | {kind: 'circle'; cx: number; cy: number; r: number; hole?: boolean}
+  | {kind: 'polygon'; points: [number, number][]; hole?: boolean};
+export type Feature = {type: 'extrude'; sketch: {plane: 'XY' | 'XZ' | 'YZ'; offset?: number; profiles: Profile[]}; depth: number; symmetric?: boolean};
+
 export type DocState = {
   meta: {projectId: string; name: string}; nodes: DocNode[]; revision: number; dirty: boolean;
   undoDepth: number; redoDepth: number; selection: string[]; path: string;
@@ -112,6 +121,8 @@ export type ProjectResult = {ok: boolean; error?: string; cancelled?: boolean; p
 export const projectNew = async (): Promise<ProjectResult> => JSON.parse(await raw!.projectNew());
 export const projectOpen = async (path = ''): Promise<ProjectResult> => JSON.parse(await raw!.projectOpen(path));
 export const projectSave = async (path = '', saveAs = false): Promise<ProjectResult> => JSON.parse(await raw!.projectSave(path, saveAs));
+export const cadAvailable = async (): Promise<boolean> => (raw ? raw.cadAvailable() : false);
+export const pickExportFile = async (kind: 2 | 3, suggested: string): Promise<ProjectResult> => JSON.parse(await raw!.pickExportFile(kind, suggested));
 export const pickMeshFile = async (): Promise<ProjectResult> => JSON.parse(await raw!.pickMeshFile());
 export const autosaveNow = async (): Promise<ProjectResult> => JSON.parse(await raw!.autosaveNow());
 export type RecoveryItem = {file: string; projectId: string; name: string};

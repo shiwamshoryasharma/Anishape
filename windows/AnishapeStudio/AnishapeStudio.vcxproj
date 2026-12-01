@@ -101,6 +101,26 @@
     </ClCompile>
   </ItemDefinitionGroup>
   <PropertyGroup Label="UserMacros" />
+  <!-- OpenCascade (vcpkg, built on drive D by deps/build-occt.ps1). The CAD features compile in only when it is installed. -->
+  <PropertyGroup>
+    <OcctRoot Condition="'$(OcctRoot)'==''">$(MSBuildThisFileDirectory)../../../deps/installed/x64-windows-release</OcctRoot>
+    <HasOcct Condition="Exists('$(OcctRoot)/include/opencascade/Standard.hxx')">true</HasOcct>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(HasOcct)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>ANISHAPE_CAD=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(OcctRoot)/include/opencascade;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>$(OcctRoot)/lib/TKernel.lib;$(OcctRoot)/lib/TKMath.lib;$(OcctRoot)/lib/TKG2d.lib;$(OcctRoot)/lib/TKG3d.lib;$(OcctRoot)/lib/TKGeomBase.lib;$(OcctRoot)/lib/TKBRep.lib;$(OcctRoot)/lib/TKGeomAlgo.lib;$(OcctRoot)/lib/TKTopAlgo.lib;$(OcctRoot)/lib/TKPrim.lib;$(OcctRoot)/lib/TKBO.lib;$(OcctRoot)/lib/TKBool.lib;$(OcctRoot)/lib/TKShHealing.lib;$(OcctRoot)/lib/TKMesh.lib;$(OcctRoot)/lib/TKXSBase.lib;$(OcctRoot)/lib/TKDE.lib;$(OcctRoot)/lib/TKDESTEP.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup Condition="'$(HasOcct)'=='true'">
+    <ClCompile Include="../../native/cad/Cad.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <WarningLevel>Level3</WarningLevel>
+    </ClCompile>
+  </ItemGroup>
   <ItemGroup>
     <ClInclude Include="AnishapeStudio.h" />
     <ClInclude Include="resource.h" />
