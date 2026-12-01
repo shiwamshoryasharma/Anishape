@@ -65,7 +65,7 @@ std::vector<render::SceneObject> BuildScene(const core::Document& doc) {
     o.rotation = {(float)w.q.x, (float)w.q.y, (float)w.q.z, (float)w.q.w};
     o.size = {(float)n.scale.x, (float)n.scale.y, (float)n.scale.z};
     o.color = {(float)n.color.x, (float)n.color.y, (float)n.color.z};
-    if (n.kind == core::Kind::Mesh) {
+    if (n.kind == core::Kind::Mesh || n.kind == core::Kind::Part) {
       auto it = doc.assets.find(n.asset);
       if (it == doc.assets.end()) continue;  // Validate() prevents this; never draw a broken reference
       o.shape = render::Shape::Mesh;

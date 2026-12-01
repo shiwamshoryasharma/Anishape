@@ -45,11 +45,12 @@ const char* KindName(Kind k) {
     case Kind::Sphere: return "sphere";
     case Kind::Frame: return "frame";
     case Kind::Mesh: return "mesh";
+    case Kind::Part: return "part";
   }
   return "box";
 }
 bool KindFromName(const std::string& s, Kind* out) {
-  for (Kind k : {Kind::Box, Kind::Cylinder, Kind::Sphere, Kind::Frame, Kind::Mesh})
+  for (Kind k : {Kind::Box, Kind::Cylinder, Kind::Sphere, Kind::Frame, Kind::Mesh, Kind::Part})
     if (s == KindName(k)) { *out = k; return true; }
   return false;
 }
@@ -146,9 +147,13 @@ bool Document::Validate(std::string* err) const {
     if (n.scale.x < 1e-6 || n.scale.y < 1e-6 || n.scale.z < 1e-6) return fail("scale must be positive in node " + n.name);
     if (n.color.x < 0 || n.color.x > 1 || n.color.y < 0 || n.color.y > 1 || n.color.z < 0 || n.color.z > 1) return fail("colour outside 0..1 in node " + n.name);
     if (!(n.roughness >= 0 && n.roughness <= 1 && n.metallic >= 0 && n.metallic <= 1)) return fail("roughness/metallic outside 0..1 in node " + n.name);
-    if (n.kind == Kind::Mesh) {
+    if (n.kind == Kind::Mesh || n.kind == Kind::Part) {
       if (n.asset.empty() || !assets.count(n.asset)) return fail("mesh node " + n.name + " references a missing asset");
-    } else if (!n.asset.empty()) return fail("only mesh nodes may carry an asset (" + n.name + ")");
+    } else if (!n.asset.empty()) return fail("only mesh and part nodes may carry an asset (" + n.name + ")");
+    if (n.kind == Kind::Part) {
+      std::string perr;
+      if (n.feature.empty() || n.feature.size() > (1u << 20) || !Json::Parse(n.feature, &perr).IsObject() || !perr.empty()) return fail("part " + n.name + " has no valid feature");
+    } else if (!n.feature.empty()) return fail("only part nodes may carry a feature (" + n.name + ")");
   }
   for (const auto& n : nodes) {
     if (n.parent.empty()) continue;
@@ -175,7 +180,8 @@ Json Document::ToJson() const {
     o.Set("id", n.id).Set("name", n.name).Set("parent", n.parent.empty() ? Json() : Json(n.parent)).Set("kind", KindName(n.kind));
     o.Set("translation", V3(n.translation)).Set("rotation", Json(Json::Array{n.rotation.x, n.rotation.y, n.rotation.z, n.rotation.w})).Set("scale", V3(n.scale));
     o.Set("color", V3(n.color)).Set("roughness", n.roughness).Set("metallic", n.metallic);
-    if (n.kind == Kind::Mesh) o.Set("asset", n.asset);
+    if (n.kind == Kind::Mesh || n.kind == Kind::Part) o.Set("asset", n.asset);
+    if (n.kind == Kind::Part) { std::string e; o.Set("feature", Json::Parse(n.feature, &e)); }
     arr.Push(std::move(o));
   }
   d.Set("nodes", std::move(arr));
@@ -217,7 +223,8 @@ bool Document::FromJson(const Json& j, Document* out, std::string* err, const st
     if (!e["roughness"].IsNumber() || !e["metallic"].IsNumber()) return fail("bad material numbers in " + n.name);
     n.roughness = e["roughness"].AsNumber();
     n.metallic = e["metallic"].AsNumber();
-    if (n.kind == Kind::Mesh) n.asset = e["asset"].AsString();
+    if (n.kind == Kind::Mesh || n.kind == Kind::Part) n.asset = e["asset"].AsString();
+    if (n.kind == Kind::Part) n.feature = e["feature"].Dump();
     d.nodes.push_back(std::move(n));
   }
   if (!d.Validate(err)) return false;
@@ -228,7 +235,7 @@ bool Document::FromJson(const Json& j, Document* out, std::string* err, const st
 std::vector<std::string> Document::ReferencedAssets() const {
   std::vector<std::string> ids;
   for (const auto& n : nodes)
-    if (n.kind == Kind::Mesh && !n.asset.empty() && std::find(ids.begin(), ids.end(), n.asset) == ids.end()) ids.push_back(n.asset);
+    if ((n.kind == Kind::Mesh || n.kind == Kind::Part) && !n.asset.empty() && std::find(ids.begin(), ids.end(), n.asset) == ids.end()) ids.push_back(n.asset);
   return ids;
 }
 

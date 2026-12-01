@@ -30,7 +30,7 @@ Vec3 Rotate(const Quat& q, const Vec3& v);
 /// URDF roll/pitch/yaw (fixed axes, R = Rz(yaw) Ry(pitch) Rx(roll)) in radians.
 Quat FromRpy(double roll, double pitch, double yaw);
 
-enum class Kind { Box, Cylinder, Sphere, Frame, Mesh };
+enum class Kind { Box, Cylinder, Sphere, Frame, Mesh, Part };
 const char* KindName(Kind k);
 bool KindFromName(const std::string& s, Kind* out);
 
@@ -43,7 +43,8 @@ struct Node {
   Quat rotation;       // parent-local
   Vec3 scale{1, 1, 1}; // geometry size multiplier (box: edge lengths in metres)
   Vec3 color{0.62, 0.70, 0.86};  // for meshes: a tint multiplied with the authored material colours
-  std::string asset;   // Kind::Mesh: id of a MeshAsset in Document::assets
+  std::string asset;   // Kind::Mesh / Kind::Part: id of a MeshAsset in Document::assets
+  std::string feature; // Kind::Part: canonical JSON of the parametric feature (sketch + extrude); `asset` is its tessellation
   double roughness = 0.45;
   double metallic = 0.1;
   bool operator==(const Node&) const = default;

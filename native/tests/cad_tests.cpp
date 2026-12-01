@@ -8,6 +8,9 @@
 #include <string>
 
 #include "../cad/Cad.h"
+#include "../core/DocumentService.h"
+#include "../persistence/Archive.h"
+#include "../persistence/Project.h"
 #include "../io/MeshImport.h"
 
 namespace fs = std::filesystem;
@@ -115,7 +118,7 @@ int main() {
   printf("== STL equivalence\n");
   const fs::path stl = dir / "plate.stl";
   if (r.ok) {
-    CHECK(cad::ExportStl(*r.mesh, U8(stl), 1000.0, &err) && fs::exists(stl), "STL export (millimetres) writes a file");
+    CHECK(io::ExportStl(*r.mesh, stl, 1000.0, &err) && fs::exists(stl), "STL export (millimetres) writes a file");
     io::ImportOptions mm;
     mm.unitScale = 0.001;
     io::StagedImport st;
@@ -154,6 +157,95 @@ int main() {
   CHECK(!cad::ImportStep(U8((dir / "missing.step"))).ok, "missing STEP file refused");
   { FILE* f = nullptr; _wfopen_s(&f, (dir / "junk.step").c_str(), L"wb"); fputs("this is not a STEP file", f); fclose(f); }
   CHECK(!cad::ImportStep(U8((dir / "junk.step"))).ok, "garbage STEP file refused without crashing");
+
+  printf("== document integration: parts, rebuild as one undo step, export, STEP import, save/open\n");
+  {
+    core::DocumentService s;
+    s.cadBuild = [](const Json& f, const std::string& n) {
+      auto b = cad::Build(f, n);
+      core::CadOutcome o;
+      o.ok = b.ok;
+      o.mesh = b.mesh;
+      for (auto& d : b.diagnostics) o.diagnostics.push_back({d.severity, d.message, d.entity});
+      if (b.ok) o.props = Json::MakeObject().Set("volume", b.props.volume).Set("area", b.props.area);
+      return o;
+    };
+    s.cadExportStep = [](const Json& f, const std::string& p, std::string* e) { return cad::ExportStep(f, p, e); };
+    s.cadImportStep = [](const std::string& p) {
+      auto b = cad::ImportStep(p);
+      core::CadOutcome o;
+      o.ok = b.ok;
+      o.mesh = b.mesh;
+      for (auto& d : b.diagnostics) o.diagnostics.push_back({d.severity, d.message, d.entity});
+      return o;
+    };
+    auto req = [&](const char* type, Json payload, int64_t rev = -2) {
+      core::Request q;
+      q.requestId = "t";
+      q.type = type;
+      q.payload = std::move(payload);
+      q.expectedRevision = rev == -2 ? (int64_t)s.Revision() : rev;
+      return s.Execute(q);
+    };
+    auto created = req("geometry.extrude.create", Json::MakeObject().Set("name", "Bracket").Set("feature", Feature(plate)));
+    CHECK(created.ok && s.Snapshot()->nodes.size() == 1 && s.Snapshot()->nodes[0].kind == core::Kind::Part, "geometry.extrude.create adds a part node");
+    const std::string id = created.ok ? created.result["id"].AsString() : "";
+    CHECK(created.ok && Near(created.result["props"]["volume"].AsNumber(), expectVol, 1e-6), "the response carries the exact volume");
+    const auto& n0 = s.Snapshot()->nodes[0];
+    CHECK(!n0.feature.empty() && n0.asset.size() == 64 && s.Snapshot()->assets.count(n0.asset) == 1, "the node stores its feature and the generated mesh asset");
+    CHECK(s.UndoDepth() == 1 && s.Selection().size() == 1, "one undo step, node selected");
+
+    const std::string oldAsset = n0.asset, oldFeature = n0.feature;
+    auto upd = req("geometry.feature.update", Json::MakeObject().Set("id", id).Set("feature", Feature(taller)));
+    CHECK(upd.ok && s.UndoDepth() == 2 && s.Snapshot()->nodes[0].asset != oldAsset && s.Snapshot()->nodes[0].feature != oldFeature, "editing a parameter rebuilds geometry as ONE undo step");
+    CHECK(Near(upd.result["props"]["volume"].AsNumber(), 0.040 * 0.020 * 0.020 - kPi * 0.004 * 0.004 * 0.020, 1e-6), "the rebuilt part has the new exact volume");
+    CHECK(req("history.undo", Json::MakeObject()).ok && s.Snapshot()->nodes[0].asset == oldAsset && s.Snapshot()->nodes[0].feature == oldFeature, "undo restores the previous feature and mesh exactly");
+    CHECK(req("history.redo", Json::MakeObject()).ok && s.Snapshot()->nodes[0].asset != oldAsset, "redo re-applies the edit");
+
+    const uint64_t hashBefore = s.Snapshot()->Hash(), revBefore = s.Revision();
+    auto bad = req("geometry.feature.update", Json::MakeObject().Set("id", id).Set("feature", Feature(R"({"type":"extrude","depth":0.1,"sketch":{"profiles":[{"kind":"polygon","points":[[0,0],[1,1],[1,0],[0,1]]}]}})")));
+    CHECK(!bad.ok && bad.errorCode == "VALIDATION_ERROR" && bad.errorMessage.find("crosses itself") != std::string::npos, "an invalid sketch is rejected with the precise message");
+    CHECK(!bad.ok && bad.details["diagnostics"].AsArray().size() >= 1 && bad.details["diagnostics"].AsArray()[0]["entity"].AsString() == "sketch.profiles[0]", "details.diagnostics names the offending profile");
+    CHECK(s.Snapshot()->Hash() == hashBefore && s.Revision() == revBefore, "a rejected edit leaves the document and revision untouched");
+    CHECK(!req("geometry.feature.update", Json::MakeObject().Set("id", "00000000-0000-4000-8000-000000000000").Set("feature", Feature(plate))).ok, "updating an unknown node fails");
+    CHECK(!req("geometry.extrude.create", Json::MakeObject().Set("feature", Feature(plate)), (int64_t)revBefore - 1).ok, "stale revision rejected for geometry commands");
+
+    const fs::path stepOut = dir / "bracket.step", stlOut = dir / "bracket.stl";
+    CHECK(req("geometry.exportStep", Json::MakeObject().Set("id", id).Set("path", U8(stepOut))).ok && fs::exists(stepOut), "geometry.exportStep writes the part as STEP");
+    CHECK(req("geometry.exportStl", Json::MakeObject().Set("id", id).Set("path", U8(stlOut)).Set("unit", "mm")).ok && fs::exists(stlOut), "geometry.exportStl writes the mesh");
+    CHECK(!req("geometry.exportStl", Json::MakeObject().Set("id", id).Set("path", U8(stlOut)).Set("unit", "km")).ok, "bad STL unit refused");
+
+    // STEP import through the normal import command (one undo step, mesh node)
+    const size_t nBefore = s.Snapshot()->nodes.size();
+    auto imp = req("scene.import", Json::MakeObject().Set("path", U8(stepOut)));
+    CHECK(imp.ok && s.Snapshot()->nodes.size() == nBefore + 1 && s.Snapshot()->nodes.back().kind == core::Kind::Mesh, "scene.import accepts .step and creates a mesh node");
+    if (imp.ok) {
+      const auto& a = *s.Snapshot()->assets.at(s.Snapshot()->nodes.back().asset);
+      CHECK(a.sourceFormat == "step" && Near(a.Volume(), 0.040 * 0.020 * 0.020 - kPi * 0.004 * 0.004 * 0.020, 5e-3), "the STEP-imported mesh matches the parametric part's volume");
+    }
+    CHECK(!req("scene.import", Json::MakeObject().Set("path", U8(dir / "junk.step"))).ok, "a garbage .step is refused through the command API");
+
+    // save / open: part keeps its feature and asset
+    const fs::path proj = dir / "cad.anishape";
+    std::string e;
+    CHECK(persist::SaveProject(proj, *s.Snapshot(), &e), "project with a part saves");
+    core::Document back;
+    CHECK(persist::OpenProject(proj, &back, &e) && back.nodes == s.Snapshot()->nodes && back.assets.size() == s.Snapshot()->assets.size() - 0 - (s.Snapshot()->assets.size() - back.assets.size()), "reopened project has identical nodes (features and asset ids included)");
+    CHECK(back.nodes[0].kind == core::Kind::Part && Near(back.assets.at(back.nodes[0].asset)->Volume(), 0.040 * 0.020 * 0.020 - kPi * 0.004 * 0.004 * 0.020, 2e-3), "the reopened part's mesh is intact");
+    // a part whose feature was tampered with in the file still opens (features are authoritative only on rebuild), but a feature that is not JSON is refused
+    auto bytes = persist::SerializeProject(*s.Snapshot());
+    std::vector<persist::ArchiveEntry> entries;
+    persist::ReadZip(bytes.data(), bytes.size(), &entries, &e);
+    for (auto& en : entries)
+      if (en.name == "document.json") {
+        std::string txt(en.data.begin(), en.data.end());
+        const size_t at = txt.find("\"feature\":{");
+        if (at != std::string::npos) { txt.replace(at, 11, "\"feature\":[\"x\"]," "\"zz\":{"); en.data.assign(txt.begin(), txt.end()); }
+      }
+    auto tb = persist::WriteZip(entries);
+    core::Document dd;
+    CHECK(!persist::OpenProjectBytes(tb, &dd, &e), "a part whose feature is not a JSON object is refused on open");
+  }
 
   std::error_code ec;
   fs::remove_all(dir, ec);

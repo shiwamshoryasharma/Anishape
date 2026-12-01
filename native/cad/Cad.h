@@ -46,7 +46,4 @@ BuildResult Build(const core::Json& feature, const std::string& name);
 bool ExportStep(const core::Json& feature, const std::string& utf8Path, std::string* err);
 /// Reads a STEP file (any unit), converts to metres and tessellates all solids/shells into one mesh asset.
 BuildResult ImportStep(const std::string& utf8Path);
-/// Binary STL writer for any mesh asset; `unitScale` multiplies lengths (1000 -> millimetres, the usual STL convention).
-bool ExportStl(const core::MeshAsset& mesh, const std::string& utf8Path, double unitScale, std::string* err);
-
 }  // namespace anishape::cad

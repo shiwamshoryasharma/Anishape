@@ -23,6 +23,8 @@ struct DocumentService::Ctx {
   Json errDetails;
   std::shared_ptr<io::StagedImport> staged;  // scene.import: parsed BEFORE the document lock is taken
   std::string stageErr, stageCode = "IMPORT_FAILED";
+  CadOutcome cad;  // geometry.*: built BEFORE the document lock is taken
+  bool cadRan = false;
 };
 
 // ---------------------------------------------------------------- request / response JSON
@@ -177,7 +179,7 @@ bool ParseImportOptions(const Json& p, io::ImportOptions* opt, std::string* err)
 }
 bool IsMutating(const std::string& t) {
   return t == "scene.node.create" || t == "scene.node.transform" || t == "scene.node.rename" || t == "scene.node.material" || t == "scene.node.reparent" ||
-         t == "scene.node.delete" || t == "project.rename" || t == "scene.import";
+         t == "scene.node.delete" || t == "project.rename" || t == "scene.import" || t == "geometry.extrude.create" || t == "geometry.feature.update";
 }
 
 }  // namespace
@@ -199,7 +201,33 @@ Response DocumentService::Execute(const Request& r) {
   Response out;
   std::vector<Event> events;
   Ctx c;
-  if (r.type == "scene.import") {  // parsing can take seconds for large files: never while holding the document lock (the renderer reads snapshots)
+  if (r.type == "geometry.extrude.create" || r.type == "geometry.feature.update") {  // kernel work: never under the document lock
+    if (!cadBuild) { c.stageErr = "this build has no CAD kernel"; c.stageCode = "UNSUPPORTED"; }
+    else if (!r.payload["feature"].IsObject()) { c.stageErr = "feature (an object) is required"; c.stageCode = "VALIDATION_ERROR"; }
+    else {
+      c.cad = cadBuild(r.payload["feature"], r.payload["name"].IsString() && !r.payload["name"].AsString().empty() ? r.payload["name"].AsString() : "Part");
+      c.cadRan = true;
+    }
+  }
+  const auto stepExt = [](const std::string& p8) {
+    std::string e = std::filesystem::path(std::u8string(p8.begin(), p8.end())).extension().string();
+    std::transform(e.begin(), e.end(), e.begin(), [](unsigned char ch) { return (char)std::tolower(ch); });
+    return e == ".step" || e == ".stp";
+  };
+  if (r.type == "scene.import" && stepExt(r.payload["path"].AsString())) {  // STEP goes through the CAD kernel, then the same staged merge
+    if (!cadImportStep) { c.stageErr = "this build cannot read STEP files (no CAD kernel)"; c.stageCode = "UNSUPPORTED"; }
+    else {
+      CadOutcome o = cadImportStep(r.payload["path"].AsString());
+      if (!o.ok) { c.stageErr = o.diagnostics.empty() ? "STEP import failed" : o.diagnostics.back().message; }
+      else {
+        auto st = std::make_shared<io::StagedImport>();
+        st->name = o.mesh->name;
+        st->format = "step";
+        st->nodes.push_back({o.mesh->name, st->AddAsset(o.mesh), {}, {}});
+        c.staged = std::move(st);
+      }
+    }
+  } else if (r.type == "scene.import") {  // parsing can take seconds for large files: never while holding the document lock (the renderer reads snapshots)
     io::ImportOptions opt;
     if (!ParseImportOptions(r.payload, &opt, &c.stageErr)) c.stageCode = "VALIDATION_ERROR";
     else {
@@ -361,6 +389,74 @@ bool DocumentService::Dispatch(const Request& r, Ctx& c, Response&) {
   }
 
   // ---- scene
+  if (t == "geometry.extrude.create" || t == "geometry.feature.update") {
+    if (!c.cadRan) return err(c.stageCode.c_str(), c.stageErr.empty() ? "CAD operation unavailable" : c.stageErr);
+    auto diagJson = [&]() { Json a = Json::MakeArray(); for (auto& d : c.cad.diagnostics) a.Push(Json::MakeObject().Set("severity", d.severity).Set("message", d.message).Set("entity", d.entity)); return a; };
+    if (!c.cad.ok || !c.cad.mesh) {
+      std::string first = "the feature is invalid";
+      for (auto& d : c.cad.diagnostics) if (d.severity == "error") { first = d.message; break; }
+      return err("VALIDATION_ERROR", first, Json::MakeObject().Set("diagnostics", diagJson()));
+    }
+    doc_.assets.emplace(c.cad.mesh->id, std::const_pointer_cast<const MeshAsset>(c.cad.mesh));
+    for (auto& d : c.cad.diagnostics) if (d.severity != "error") c.diags.push_back(d);
+    const std::string feat = p["feature"].Dump();
+    Json res = Json::MakeObject();
+    if (t == "geometry.extrude.create") {
+      Node n;
+      n.kind = Kind::Part;
+      n.id = NewUuid();
+      n.name = doc_.UniqueName(p["name"].IsString() && !p["name"].AsString().empty() ? p["name"].AsString().substr(0, 120) : "Part");
+      if (p.Has("translation") && !ReadV3(p["translation"], &n.translation)) return err("VALIDATION_ERROR", "translation must be 3 finite numbers");
+      n.color = {1, 1, 1};
+      n.asset = c.cad.mesh->id;
+      n.feature = feat;
+      Edit e;
+      e.id = n.id;
+      e.after = n;
+      e.indexAfter = (int)doc_.nodes.size();
+      c.edits.push_back(std::move(e));
+      c.changed.push_back(n.id);
+      c.label = "Create " + n.name;
+      res.Set("id", n.id).Set("name", n.name);
+      doc_.nodes.push_back(n);
+      selection_ = {n.id};
+      c.mutated = true;
+    } else {
+      Node* n = nullptr;
+      if (!needNode(p["id"].AsString(), &n)) return false;
+      if (n->kind != Kind::Part) return err("VALIDATION_ERROR", "only part nodes have a feature");
+      const Node old = *n;
+      n->feature = feat;
+      n->asset = c.cad.mesh->id;
+      if (!(old == *n)) { recordUpdate(old, *n, doc_.IndexOf(old.id)); c.label = "Edit " + old.name; }
+      res.Set("id", old.id);
+    }
+    res.Set("props", c.cad.props);
+    std::string verr;
+    if (!doc_.Validate(&verr)) return err("VALIDATION_ERROR", verr);
+    c.result = std::move(res);
+    return true;
+  }
+  if (t == "geometry.exportStep" || t == "geometry.exportStl") {
+    Node* n = nullptr;
+    if (!needNode(p["id"].AsString(), &n)) return false;
+    const std::string out8 = p["path"].AsString();
+    if (out8.empty()) return err("VALIDATION_ERROR", "path is required");
+    std::string werr;
+    if (t == "geometry.exportStep") {
+      if (!cadExportStep) return err("UNSUPPORTED", "this build has no CAD kernel");
+      if (n->kind != Kind::Part) return err("UNSUPPORTED", "STEP export needs a parametric part (imported meshes have no B-rep)");
+      std::string pe;
+      if (!cadExportStep(Json::Parse(n->feature, &pe), out8, &werr)) return err("EXPORT_FAILED", werr);
+    } else {
+      if (n->asset.empty()) return err("UNSUPPORTED", "this node has no mesh geometry");
+      const std::string unit = p["unit"].IsString() ? p["unit"].AsString() : "mm";
+      if (unit != "mm" && unit != "m") return err("VALIDATION_ERROR", "unit must be \"mm\" or \"m\"");
+      if (!io::ExportStl(*doc_.assets.at(n->asset), std::filesystem::path(std::u8string(out8.begin(), out8.end())), unit == "mm" ? 1000.0 : 1.0, &werr)) return err("EXPORT_FAILED", werr);
+    }
+    c.result = Json::MakeObject().Set("path", out8);
+    return true;
+  }
   if (t == "scene.import") {
     if (!c.staged) return err(c.stageCode.c_str(), c.stageErr.empty() ? "import failed" : c.stageErr);
     Vec3 base;
@@ -419,7 +515,7 @@ bool DocumentService::Dispatch(const Request& r, Ctx& c, Response&) {
   }
   if (t == "scene.node.create") {
     Node n;
-    if (!KindFromName(p["kind"].AsString(), &n.kind) || n.kind == Kind::Mesh) return err("VALIDATION_ERROR", "kind must be box|cylinder|sphere|frame (meshes come from scene.import)");
+    if (!KindFromName(p["kind"].AsString(), &n.kind) || n.kind == Kind::Mesh || n.kind == Kind::Part) return err("VALIDATION_ERROR", "kind must be box|cylinder|sphere|frame (meshes come from scene.import, parts from geometry.extrude.create)");
     n.id = p.Has("id") ? p["id"].AsString() : NewUuid();
     if (!IsUuid(n.id) || doc_.Find(n.id)) return err("VALIDATION_ERROR", "id must be an unused UUID");
     n.name = p["name"].IsString() && !p["name"].AsString().empty() ? p["name"].AsString() : doc_.UniqueName(n.kind == Kind::Box ? "Box" : n.kind == Kind::Cylinder ? "Cylinder" : n.kind == Kind::Sphere ? "Sphere" : "Frame");

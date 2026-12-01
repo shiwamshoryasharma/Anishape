@@ -37,6 +37,9 @@ struct StagedImport {
   int AddAsset(std::shared_ptr<core::MeshAsset> a);
 };
 
+/// Binary STL writer for any mesh asset; `unitScale` multiplies lengths (1000 -> millimetres, the usual STL convention).
+bool ExportStl(const core::MeshAsset& mesh, const std::filesystem::path& path, double unitScale, std::string* err);
+
 /// "stl" | "obj" | "gltf" | "glb" | "dae" | "" (unknown), from the extension (case-insensitive).
 std::string DetectFormat(const std::filesystem::path& p);
 bool ImportMeshFile(const std::filesystem::path& file, const ImportOptions& opt, StagedImport* out, std::string* err);

@@ -47,6 +47,14 @@ struct Event {
   Json data;
 };
 
+/// Result of a CAD operation supplied by the host (the document core does not link the geometry kernel).
+struct CadOutcome {
+  bool ok = false;
+  std::shared_ptr<MeshAsset> mesh;
+  Json props;  // {volume, area, boundsMin[3], boundsMax[3]} of the exact solid
+  std::vector<Diagnostic> diagnostics;
+};
+
 class DocumentService {
  public:
   DocumentService();
@@ -70,6 +78,10 @@ class DocumentService {
   bool InTransaction() const;
 
   std::function<void(const Event&)> onEvent;  // invoked after the lock is released
+  // CAD hooks (set by hosts that link OpenCascade): build a feature into a mesh, export STEP, import STEP.
+  std::function<CadOutcome(const Json& feature, const std::string& name)> cadBuild;
+  std::function<bool(const Json& feature, const std::string& path, std::string* err)> cadExportStep;
+  std::function<CadOutcome(const std::string& path)> cadImportStep;
   size_t maxUndoEntries = 200;
   size_t maxUndoBytes = 32u << 20;
 
