@@ -1,0 +1,10 @@
+# ADR-0008: mesh assets and importers (M3)
+
+- Status: accepted (2026-12-01)
+- Decisions:
+  1. **Content-addressed, immutable mesh assets** (`MeshAsset`, id = SHA-256 of geometry + materials) held by the document as `shared_ptr<const MeshAsset>`. Document copies (copy-on-execute, snapshots) therefore stay cheap and the renderer reads the asset memory directly (zero-copy `MeshData` view) with no per-frame or per-commit duplication. Identical imports deduplicate.
+  2. **Assets are not part of undo history.** Undo/redo only change node records; an asset orphaned by undo stays in memory so redo works, and is simply not written on save.
+  3. **Staged import.** Parsing happens before the document lock is taken (the render thread reads snapshots and must never wait for a multi-second parse), produces a `StagedImport` and is merged by ONE command: one undo step, and a failed import cannot leave partial state. `placement: "beside"` puts new content past everything already in the scene so imports do not land inside existing objects.
+  4. **Own importers** (STL, OBJ+MTL, glTF/GLB, COLLADA with a small XML reader) instead of a general library: no dependency manager existed when they were written, they are about 1500 lines, fully fuzz-style tested (truncation, bad indices, entity bombs, path escapes), and they stay platform-free so they can run headless. Node transforms are baked into vertices (node translation kept as the node origin) so any matrix, including mirrored ones, imports correctly. An external library (assimp, tinygltf) can replace them when more formats are needed; the staged interface stays.
+  5. **Security policy for all importers:** size, vertex, index, element and depth limits; no network access; external references must stay inside the importing file's directory; DOCTYPE internal subsets refused.
+- Consequences: simple and fast (35 real robot DAE files, 2.3 M triangles, import in about 10 s); textures are only recorded by path until M5; skinning, animation, cameras and lights are not imported.

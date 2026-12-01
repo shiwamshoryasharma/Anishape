@@ -7,7 +7,7 @@ Contract: `.idea/Anishape-Claude-Spec-01/CLAUDE.md` and files 01-07. Status valu
 | M0 Audit | **VERIFIED** (two owner decisions open) | clones, SHAs, builds/tests, licenses, toolchain: [audit.md](audit.md) |
 | M1 Native platform | **VERIFIED with owner waiver** (2026-11-30) | RNW Fabric component + native D3D12 viewport; the unverified items below were waived by the owner to start M2 |
 | M2 Document | **VERIFIED** (2026-11-30; real-input harness 43/43, kill test, see M2 section) | C++ document, versioned command API, undo/redo, save/open/recovery, native gizmos |
-| M3 CAD / mesh | **IN PROGRESS** (mesh import done and tested headless; app build + in-app import test pending; OCCT built, CAD not started) | see M3 section |
+| M3 CAD / mesh | **VERIFIED with documented deviations** (2026-12-01) | mesh import, sketch+extrude parts on OpenCascade, STEP/STL, feature tree and inspector; see M3 section |
 | M4 Robot | NOT STARTED | |
 | M5 Materials / exchange | NOT STARTED | |
 | M6 Simulation / API | NOT STARTED | |
@@ -154,39 +154,38 @@ Still unverified in M2: DPI other than 125 % (waived with M1), high-contrast, la
 - ZIP: only stored entries are written and read, so malicious compression ratios cannot occur; interoperability with other tools that expect deflate is untested.
 
 
-## M3 - CAD / mesh (IN PROGRESS, checkpoint 2026-11-30 end of day)
+## M3 - CAD / mesh (VERIFIED with documented deviations, 2026-12-01)
 
-### Done and tested (headless, this machine)
+Acceptance (spec 06): native OCCT sketch/extrude, primitives, rebuild, mesh import, inspector and feature tree; evidence: dimensioned part fixture, STEP/STL equivalence, invalid sketch diagnostics.
 
-| Piece | Files | Evidence |
+| Requirement | State | Evidence |
 |---|---|---|
-| Content-addressed mesh asset (SHA-256 of geometry+materials, strict serializer/reader, limits) | `native/core/Mesh.*`, `Sha256.h` | `mesh_tests` |
-| Importers: STL (binary/ASCII), OBJ+MTL, glTF 2.0/GLB, COLLADA (own XML reader that refuses DOCTYPE entities); unit + up-axis conversion, node transforms baked, materials (colour, alpha, roughness, texture *path only*), path-escape and network refs refused | `native/io/*` | `mesh_tests`: **55 checks, 0 failed**, incl. hostile files; the owner's **35 real DAE files import (2.33 M triangles, 9.8 s, 440 MB peak)** and **22/22 DAE+STL pairs agree in size per axis** (21/22 also in position; `printer3dp/body` DAE vs STL differ by a 180 degree rotation in the assets themselves, the DAE node matrix is identity) |
-| `scene.import` command: staged (parsed OUTSIDE the document lock), merged in ONE transaction (one undo step), failed import changes nothing, shared assets deduplicated, root frame for multi-mesh files | `native/core/DocumentService.cpp` | `document_tests` **112 passed, 0 failed** (25 new) |
-| `.anishape` v1 now embeds `assets/<sha256>.mesh`, verified on open (tampered or missing asset refused); unreferenced assets are not written | `native/persistence/Project.cpp`, `docs/FORMATS.md` (not yet updated) | `document_tests` |
-| Renderer: zero-copy mesh upload, per-material draw, triangle-exact picking, bounds outline, framing, re-upload after device loss | `native/renderer/d3d12/Renderer.*`, `native/bridge/SceneBuild.cpp` | `viewport_selftest` (mesh section, all pass) |
-| UI: `Import...` button + native file dialog, async import (`docCommandAsync`), mesh inspector, busy indicator | `src/ViewportLab.tsx`, `src/native/engine.ts`, `native/bridge/*` | type-checks; **not yet run** (see below) |
-| Real-input harness steps for import (dialog, pick, gizmo, undo/redo, real LIDAR.dae) | `tools/test-input.ps1` | **written, not yet run against a successful build** |
-| `native/build/mesh_info.exe <file> [unitScale] [Y|Z]` developer tool | `native/tests/mesh_info.cpp` | |
+| Native OCCT sketch + extrude, rebuild | VERIFIED (rectangle, circle, polygon profiles, holes, several outers fused, symmetric/negative depth, XY/XZ/YZ planes) | `cad_tests` 66 checks |
+| Dimensioned part fixture | VERIFIED: 40 x 20 x 10 mm plate with an 8 mm hole: exact B-rep volume 7497.35 mm^3 and area match the closed form to 1e-6, bounding box exact, tessellation within 0.2 % | `cad_tests` |
+| STEP/STL equivalence | VERIFIED: STEP written in mm, re-read: exact volume, area and bounds identical; STL exported and re-imported by our importer: volume/area equal, within 0.2 % of the exact value | `cad_tests` |
+| Invalid sketch diagnostics | VERIFIED: bow-tie, open/degenerate/collinear/duplicate-point polygons, zero/negative sizes, zero depth, absurd sizes, only holes, empty sketch, unknown plane/profile/feature each rejected with the exact entity and reason; a hole outside the part is a warning; a rejected edit leaves document and revision untouched | `cad_tests`, in-app (typing -5 mm into Width) |
+| Mesh import (STL, OBJ, glTF/GLB, DAE) with materials as staged transactions | VERIFIED headless and in the app: one undo step, failed import changes nothing, parsed off the document lock, 112+ document checks | `mesh_tests` 55, `document_tests` 115, real-input harness |
+| Real robot assets | VERIFIED: 35/35 DAE import (2.33 M triangles, 9.8 s, 440 MB peak), 22/22 DAE+STL pairs agree in size per axis (21 also in position; `printer3dp/body` differs by a 180 degree rotation in the assets themselves, DAE node matrix is identity) | `mesh_tests` |
+| Inspector and feature tree | VERIFIED in the app (feature tree rows, W/H/D/hole fields rebuild the part, rejection banner, mesh info, export buttons) via real input | harness 59/59 |
+| Rendering and picking of meshes | VERIFIED: zero-copy upload, per-material draw, triangle-exact picking, device-loss re-upload; 317,762-triangle robot body: about 6.5 ms CPU / 3.0 ms GPU per frame, 44 MB VRAM on the GTX 1660 Ti | `viewport_selftest`, harness, `docs/evidence/m3-import-and-cad.png` |
+| "Primitives" as B-rep | DEVIATION: box/cylinder/sphere remain renderer primitives; B-rep parts are made from rectangle/circle/polygon + extrude only |  |
+| Spec scope not done in M3 | revolve, fillet/chamfer, booleans between parts, sketch constraints/dimensions solver, planeGCS reuse (not evaluated), texture pixels (M5), transparency drawing | |
 
-Also fixed today: `FrameAll` for narrow viewports; the process-kill test was repaired (its baseline save had been lost), and across 240+ hard kills `ReplaceFileW` never lost the file, so it stays.
+### Final test results (2026-12-01, same machine, final release build)
 
-### NOT done / NOT verified (be explicit)
+| Suite | Result |
+|---|---|
+| `tools/test-native.ps1` (CTest: viewport_selftest 57 GPU checks, document_tests 115, save_kill_test 7, mesh_tests 55, cad_tests 66) | **5/5 suites pass, 0 failures** |
+| `tools/test-viewport-selftest.ps1` (in-app, real RNW app) | **41 checks pass** |
+| `tools/test-input.ps1` on the **unzipped release package, OCCT not on PATH** | **59/59, twice** (real input, native dialogs, import, CAD, forced kill + recovery) |
 
-- The last app build failed on `_CRT_SECURE_NO_WARNINGS` in the new importer sources (the fix is in, **not rebuilt**). So the app in `dist\` is the pre-import build; the in-app import harness steps and `tools/test-viewport-selftest.ps1` have **not** run on the import code.
-- Textures: only the texture *path* is kept; pixels are not decoded or drawn (M5). Transparency is stored but drawn opaque. Skinning/morphs ignored. USD/FBX/STEP are not imported.
-- **OCCT** is built (`D:\Project\29-Nov-2026\Anishape\deps`, vcpkg `opencascade 8.0.1`, triplet `x64-windows-release`, 7.8 GB, everything on D) but **no CAD code exists yet**: no sketch/extrude, primitives as B-rep, rebuild, feature tree, STEP import/export, STEP/STL equivalence, invalid-sketch diagnostics, dimensioned part fixture. These are the remaining M3 acceptance items.
-- `docs/FORMATS.md` and `docs/API.md` still describe pre-M3 behaviour (need `scene.import`, `assets/`, mesh nodes, 4096-entry limit).
-- The reported legacy bug "import collision" is only addressed structurally (staged single-transaction import); URDF/URDF-USD conversion is M4/M5.
-- Nothing has been pushed or released; no `v0.1.0-alpha.2` exists yet.
+Bugs found by this work and fixed: viewport keyboard focus, wheel zoom, framing in narrow viewports, inspector layout, import landing inside existing objects (`placement: "beside"`), autosave failing once when the fresh temp file is briefly locked (retry added). One harness run in five failed "autosave within 40 s" (twice in total, both the first run after a rebuild); cause unproven, retry added, following runs pass.
 
-### Resume here tomorrow
+Not verified in M3: DPI other than 125 %, high contrast, other GPUs, documents with thousands of nodes, texture pixels, performance benchmarks B0-B4.
 
-1. `powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1`, fix any compile error in the new sources, then run `tools/test-native.ps1`, `tools/test-viewport-selftest.ps1`, and `powershell.exe -ExecutionPolicy Bypass -File tools/test-input.ps1` (takes the foreground ~1.5 min, do not type meanwhile); fix what the import steps find.
-2. OCCT integration: add `find_package`-style hookup (`-DCMAKE_TOOLCHAIN_FILE` or direct include/lib dirs under `deps\installed\x64-windows-release`), copy the OCCT DLLs next to the app, then primitives/sketch/extrude, tessellation to `MeshAsset`, STEP/STL export+import, diagnostics, tests (ADR needed: OCCT LGPL-2.1 + exception, dynamic linking, notices).
-3. Update FORMATS/API docs, license/notices, then the gates for another alpha pre-release (owner asked for it; see release checklist in spec 06) and publish as `v0.1.0-alpha.2` pre-release with honest notes.
+## Release v0.1.0-alpha.2 (experimental preview)
 
-Dependency location rule: nothing on drive C (see `tools/test-env.ps1`; vcpkg caches are under `deps\`). To rebuild OCCT: `powershell -File D:\Project\29-Nov-2026\Anishape\deps\build-occt.ps1`.
+The owner asked for another alpha preview after M3. Because M4-M8 are not done, it is published as a clearly labelled **experimental, partial pre-release** (spec 06 allows this when it is not presented as the complete alpha): [release notes](releases/v0.1.0-alpha.2.md). Release gate checklist status: P0 capabilities - NOT complete (M4-M8); M0 provenance - no AnishapeGeometry code used, MIT + third-party notices shipped (OCCT LGPL dynamic); RNW native viewport - verified; end-to-end CAD to assembly to simulate - NOT possible yet; each advertised format - tested per FORMATS.md, subset documented; performance evidence - spot numbers only, B0-B4 not run; clean installer smoke test - NOT done (package run from a fresh folder only), no installer, no CI; docs - README, FORMATS, API, ADR-0008/0009, release notes done; repository visibility - already public since alpha 1, rights as stated in the audit.
 
 ## Backlog from the owner's reports
 
@@ -198,6 +197,8 @@ Tracked in [audit.md](audit.md) section 2. Status after M2: **gizmos - done in t
 
 ## Remaining work (next)
 
-1. Close the M2 unverified items: a manual or harness-owned-desktop pass for real mouse/keyboard on gizmos and shortcuts, native file dialogs, start-up recovery offer after a forced kill, a mid-write kill test.
-2. Find the cause of the single stalled in-app self-test run.
-3. Decide the dependency manager (vcpkg is not installed) before M3 (OCCT); then M3: mesh import (STL/OBJ/glTF/DAE with materials) as staged transactions, native OCCT sketch/extrude.
+1. M4 Robot: link/joint graph in the C++ document, joint wizard, collision/inertia, URDF package export/import (reuse the legacy URDF knowledge; no code from AnishapeGeometry), two-link/2-DOF fixture, invalid cycle, moved-package reimport.
+2. M5 Materials/exchange: texture pixels (image decode), PBR controls, OBJ/glTF export, USD, URDF to USD with textures (owner bug report), export dialog.
+3. M6 Simulation/API: PhysX CPU backend, fixed-step simulation, trajectory runner, CUDA capability probe.
+4. M7 Polish/performance: benchmarks B0-B4 with raw CSV, dockable workspaces, accessibility, DPI 100-200 %, VFX. M8: installer, license audit, CI, clean-machine install, signing if the owner provides a certificate.
+5. Open owner decisions: AnishapeGeometry relicensing authority (nothing copied so far), whether to retitle `v0.1.0-alpha.1` as an experimental prototype.

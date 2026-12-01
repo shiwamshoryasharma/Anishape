@@ -31,9 +31,12 @@ You build links in 3D, attach joints with a click, tune materials, and drive the
 the UI or from your own scripts over a local API. When you are done, export to the formats
 your pipeline already uses.
 
-> **Alpha preview 1 (`0.1.0-alpha.1`).** This is the first public cut of the new native app.
-> The foundation (GPU renderer, scene graph, URDF authoring, file I/O, API) works today.
-> Several headline features are deliberately *not* here yet; see [Status](#status-what-works-and-what-does-not).
+> **Alpha preview 2 (`0.1.0-alpha.2`): an experimental, partial build.** It contains the first
+> milestones (M0-M3) of the rewrite as a **native workbench** (`Anishape-Workbench.cmd`) next to the
+> legacy alpha-1 studio (`AnishapeStudio.exe`). The workbench is a real React Native Windows app with a
+> native DirectX 12 viewport, a C++ document engine, undo/redo, crash-safe save, native gizmos, mesh import
+> and a parametric CAD kernel; robot building, simulation, textures and an installer are **not** in it yet.
+> See [What is new in alpha 2](#what-is-new-in-alpha-2) and [Status](#status-what-works-and-what-does-not).
 
 ## Highlights
 
@@ -47,10 +50,30 @@ your pipeline already uses.
 | **Scriptable** | A local WebSocket API drives joints from Python, C++, ROS bridges or anything else. |
 | **Open formats** | `.anishape`, URDF, STL, OBJ, glTF/GLB, DAE, USDA today; STEP, FBX and binary USD are on the roadmap. |
 
+## What is new in alpha 2
+
+<img src="docs/evidence/m3-import-and-cad.png" alt="A 317,000-triangle robot body imported from COLLADA in the native workbench" width="760" />
+
+*A real robot body (`body.dae`, 317,762 triangles, 10 materials) imported into the native viewport.*
+
+Run `Anishape-Workbench.cmd` (or `AnishapeStudio.exe --viewport-lab`):
+
+- **Native GPU viewport inside React Native Windows** (DirectX 12 on your hardware GPU, composition-hosted so
+  React Native menus and overlays draw above it; no WebView, no browser rendering).
+- **One C++ document** with a versioned command API (revision-checked commands, undo/redo, selection, drag
+  transactions), `.anishape` save/open with atomic verified writes, autosave and crash recovery.
+- **Gizmos**: translate / rotate / scale, world or local, one undo step per drag.
+- **Mesh import**: STL, OBJ, glTF/GLB and COLLADA (`.dae`, including the units, up-axis and material handling that
+  broke the alpha-1 importer), imported off the UI thread as one undoable step and placed beside what is already there.
+- **Parametric CAD** on OpenCascade: sketch rectangles, circles and polygons (with holes), extrude, edit the
+  dimensions and the part rebuilds; invalid sketches are rejected with the exact reason; STEP and STL export, STEP import.
+- **Tested on real input**: a harness drives the real app with genuine mouse and keyboard events, native file dialogs
+  and a forced process kill; see `docs/progress.md` for the actual results and for everything that is still unverified.
+
 ## Install
 
-1. Download `Anishape-0.1.0-alpha.1-win-x64.zip` from the [latest release](https://github.com/shiwamshoryasharma/Anishape/releases).
-2. Unzip anywhere and run `AnishapeStudio.exe`.
+1. Download `Anishape-0.1.0-alpha.2-win-x64.zip` from the [latest release](https://github.com/shiwamshoryasharma/Anishape/releases) and verify the SHA-256 in the release notes.
+2. Unzip anywhere. Run `Anishape-Workbench.cmd` for the new native workbench, or `AnishapeStudio.exe` for the legacy alpha-1 studio.
 
 **Requirements**
 
@@ -91,6 +114,8 @@ Values are radians (metres for prismatic joints) and are clamped to the joint li
 See [`examples/drive_joints.py`](examples/drive_joints.py).
 
 ## File formats
+
+> The table below is the **legacy studio's** I/O. The formats of the new native workbench (and what each one loses) are in [`docs/FORMATS.md`](docs/FORMATS.md).
 
 | Format | Import | Export | Notes |
 | :-- | :--: | :--: | :-- |
@@ -160,13 +185,25 @@ powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
 ```
 
 Needs Node 22+, Rust (MSVC toolchain) and Visual Studio 2022 or Build Tools with *Desktop development with C++*.
+The CAD kernel is optional: run `scripts/build-occt.ps1` once (vcpkg builds OpenCascade, about 50 minutes and 8 GB; nothing is
+written outside the `deps` folder) and the build links it in; without it the CAD commands answer `UNSUPPORTED`.
+Tests: `tools/test-native.ps1` (headless + GPU), `tools/test-viewport-selftest.ps1` (in-app), `tools/test-input.ps1` (real input; takes the foreground for a few minutes).
 The output lands in `dist/Anishape-win-x64`. Details and the reasons for the two RNW workarounds are in the script.
 
 Engine only: `cd engine && cargo test && cargo run --release` (opens the viewport standalone for development).
 
 ## Status: what works and what does not
 
-**Working in alpha 1:** GPU viewport, primitives and mesh links, hierarchy, URDF authoring and export, joint
+**Native workbench (alpha 2), tested on this project's development machine only (GTX 1660 Ti laptop, Windows 11, 125 % scaling):**
+documents, undo/redo, save/open/recovery, gizmos, mesh import (35 real robot DAE files, 22 DAE/STL pairs agree in size),
+sketch + extrude parts with exact volumes, STEP/STL round trips.
+
+**Not in alpha 2 (honest list):** robot links, joints, URDF and URDF-to-USD conversion in the new workbench (the legacy studio still does URDF);
+physics and simulation; image textures (texture file names are kept, pixels are not drawn) and transparency; USD, FBX;
+revolve, fillet, boolean features, sketch constraints, assemblies; dockable workspaces; the performance benchmarks of the architecture spec;
+DPI other than 125 %, high-contrast and other GPUs are unverified; no installer, unsigned (SmartScreen will warn), no clean-machine install test, no CI.
+
+**Working in alpha 1 (legacy studio):** GPU viewport, primitives and mesh links, hierarchy, URDF authoring and export, joint
 kinematics, materials (colour, roughness, metallic), `.anishape` save/load, the import/export formats above,
 CUDA detection, local API.
 

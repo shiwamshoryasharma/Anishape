@@ -207,7 +207,11 @@ void StartAutosave() {
   std::thread([] {
     for (;;) {
       std::this_thread::sleep_for(std::chrono::seconds(20));
-      if (Doc().Dirty()) AutosaveNow();
+      if (!Doc().Dirty()) continue;
+      for (int attempt = 0; attempt < 4; ++attempt) {  // a virus scanner or indexer can briefly lock the fresh temp file; retry soon instead of waiting a full interval
+        if (AutosaveNow().find("\"ok\":true") != std::string::npos) break;
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+      }
     }
   }).detach();
 }

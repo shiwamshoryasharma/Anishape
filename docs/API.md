@@ -12,7 +12,7 @@ One versioned service (`native/core/DocumentService`) serves the UI, native view
 Response: `{ apiVersion, requestId, ok, revision, changedIds[], diagnostics[], error?: {code, message, details}, result? }`.
 
 - `expectedRevision` is **required** for mutating commands; a mismatch returns `REVISION_CONFLICT` with `details.currentRevision` and changes nothing.
-- A failing command restores the whole document (no partial edits). Error codes in use: `REVISION_CONFLICT`, `VALIDATION_ERROR`, `NOT_FOUND`, `HAS_DEPENDENTS`, `UNSUPPORTED`.
+- A failing command restores the whole document (no partial edits). Error codes in use: `REVISION_CONFLICT`, `VALIDATION_ERROR`, `NOT_FOUND`, `HAS_DEPENDENTS`, `UNSUPPORTED`, `IMPORT_FAILED`, `EXPORT_FAILED`. Validation errors of geometry commands carry `error.details.diagnostics[] = {severity, message, entity}` naming the offending sketch entity (for example `sketch.profiles[1]`).
 - Units: metres, radians, kilograms; Z-up, right-handed; quaternions are `[x, y, z, w]`; `rpy` is URDF roll/pitch/yaw (fixed axes). A node's `scale` applies to its own geometry only (not to children).
 - Events (native module event `anishapeDocument`): `document.changed {revision, changedIds | reset}`, `selection.changed {ids}`; UI hints `deleteBlocked`, `commandRejected`, `shortcut`.
 
@@ -31,6 +31,14 @@ Response: `{ apiVersion, requestId, ok, revision, changedIds[], diagnostics[], e
 | `history.undo` / `history.redo` | - | refused while a transaction is open |
 | `history.begin` / `history.commit` / `history.rollback` | `label?` | drag preview: edits apply live, commit = ONE undo step |
 
+| `scene.import` | `path`, `unitScale?`, `upAxis?` (`"Y"`/`"Z"`), `translation?`, `placement?` (`"origin"` default, `"beside"` = just past everything already in the scene), `name?` | STL, OBJ, glTF/GLB, DAE, STEP. The file is parsed OUTSIDE the document lock into a staged result, then merged in ONE command (one undo step): one mesh node, or a root frame with a mesh child per instance. A failed import changes nothing. Result: `rootId`, `ids`, `format`, `triangles`, `assets`, `warnings`; warnings are also returned as `diagnostics`. |
+| `geometry.extrude.create` | `feature` (see FORMATS.md), `name?`, `translation?` | Builds a part on the CAD kernel (OpenCascade), tessellates it and adds a `part` node. Result: `id`, `props` {exact `volume` m^3, `area` m^2, `boundsMin/Max`}. Invalid sketches are rejected with diagnostics (self-intersection, zero area, open outline, non-positive sizes, zero depth, holes only, units mistakes); a hole outside the part is a warning. |
+| `geometry.feature.update` | `id`, `feature` (the complete new feature) | Rebuilds the part; ONE undo step; a rejected feature leaves the document and revision untouched. |
+| `geometry.exportStep` | `id`, `path` | Read-only. Writes a part as STEP (millimetres). Meshes have no B-rep and are refused (`UNSUPPORTED`). |
+| `geometry.exportStl` | `id`, `path`, `unit?` (`"mm"` default or `"m"`) | Read-only. Binary STL of any mesh or part. |
+
 Project operations (new/open/save/autosave/recovery) are native module methods (`projectNew`, `projectOpen`, `projectSave`, `autosaveNow`, `recoveryList/Restore/Discard`), see `native/bridge/DocumentBridge.h`.
 
-Not yet implemented from the spec namespaces: geometry, material library, robot, simulation, asset import/export, job and engine commands (M3-M6).
+Native module extras: `docCommandAsync` (same API on a worker thread, used for imports), `pickMeshFile`, `pickExportFile`, `cadAvailable`.
+
+Not yet implemented from the spec namespaces: material library, robot, simulation, USD/URDF exchange, job and engine commands (M4-M6). Sketch constraints beyond the three profile kinds, other features (revolve, fillet, boolean between parts) and assemblies are not implemented.

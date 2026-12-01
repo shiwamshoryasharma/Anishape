@@ -39,8 +39,29 @@ Copy-Item windows/x64/Release/* $out -Recurse -Exclude *.pdb
 # OpenCascade runtime (LGPL-2.1 with the OCCT exception, dynamically linked) and its dependencies, when the CAD kernel was built in
 $occtBin = Join-Path (Split-Path $root -Parent) 'deps\installed\x64-windows-release\bin'
 if (Test-Path $occtBin) { Get-ChildItem $occtBin -Filter *.dll | Copy-Item -Destination $out }
+# license texts that must travel with the redistributed binaries
+$lic = Join-Path $out 'licenses'
+New-Item -ItemType Directory -Force $lic | Out-Null
+Copy-Item LICENSE (Join-Path $lic 'Anishape-MIT-LICENSE.txt')
+Copy-Item THIRD-PARTY-NOTICES.md $out
+$share = Join-Path (Split-Path $root -Parent) 'deps\installed\x64-windows-release\share'
+foreach ($port in 'opencascade', 'freetype', 'libpng', 'zlib', 'bzip2', 'brotli') {
+  $c = Join-Path $share "$port\copyright"
+  if (Test-Path $c) { Copy-Item $c (Join-Path $lic "$port-copyright.txt") }
+}
+# the new native workbench (M0-M3) is started with a flag; the plain exe is still the legacy prototype UI
+Set-Content -Path (Join-Path $out 'Anishape-Workbench.cmd') -Value '@echo off' , 'start "" "%~dp0AnishapeStudio.exe" --viewport-lab' -Encoding ASCII
 Remove-Item "$out/sourcemaps" -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$out/engine" | Out-Null
 Copy-Item engine/target/release/anishape-engine.exe "$out/engine/"
 Copy-Item LICENSE, README.md $out
 Write-Host "done: $out (v$version)"
+
+# release archive + checksum (the release notes quote the SHA-256)
+$zip = "dist/Anishape-$version-win-x64.zip"
+Remove-Item $zip, "$zip.sha256" -ErrorAction SilentlyContinue
+tar.exe -a -c -f $zip -C dist Anishape-win-x64
+if ($LASTEXITCODE) { throw 'tar failed' }
+$hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+Set-Content "$zip.sha256" "$hash  $(Split-Path $zip -Leaf)" -Encoding ASCII
+Write-Host "archive: $zip  sha256 $hash"
