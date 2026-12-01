@@ -92,6 +92,8 @@ Contract: `Anishape-Workbench-V3-Claude.md`. Audit: [`workbench-v3-audit.md`](wo
 | In-app self-test, installed copy | 41 of 41 |
 | `tools/test-input.ps1` (real input) | 71 of 71 on the final run (earlier runs on the new shell failed 2 to 7 steps while three test-side problems and two app bugs were found and fixed, below) |
 
+**Updater, verified against the published release:** `update_net download 0.1.0-alpha.2 <dir>` found alpha.3, followed GitHub's redirect to the asset CDN, downloaded the 43 MB installer and its SHA-256 matched the `.sha256` asset and the local build. Two bugs found by doing exactly that and fixed before the final assets were uploaded: the redirect's signed query string was dropped, and the 8 s connect timeout was too short for the asset CDN on this network (27 s end to end). GitHub's release list can also lag a few seconds behind a publish, so a check right after publishing may say "up to date".
+
 Found by running the app: `accessibilityValue` with non-integer numbers makes React Native Windows throw while drawing the slider, which blanked the whole window; fixed, and every dock panel now sits in an error boundary that shows the error instead of blanking the window. A click on the native viewport did not dismiss an open menu (clicks on the composition surface bypass RN's dismiss layer); the native side now reports the press.
 
 ## Not done (V3 blockers, in contract order)
@@ -99,5 +101,5 @@ Found by running the app: `accessibilityValue` with non-integer numbers makes Re
 - **V3-2 native multi-window spike was not started.** No second top-level window, no second viewport, no docking drag/tab/split/float, no multi-monitor layouts, no saved layouts. These are P0 in the contract: **Alpha.3 is therefore not complete.**
 - Feature history with rollback, sketch constraints, mesh editing, assembly mates, authoring links/joints, collision/inertia, URDF export, physics, scripting.
 - Menu keyboard navigation, recent projects, clipboard, multi-selection.
-- Not verified: DPI other than 125 %, high contrast, reduced motion, other GPUs, a clean machine, the interactive installer wizard beyond rendering the form, performance benchmarks.
+- Not verified: the update **install** step on a machine that has an older version installed (the download and checksum check was verified end to end, see below); DPI other than 125 %, high contrast, reduced motion, other GPUs, a clean machine, the interactive installer wizard beyond rendering the form, performance benchmarks.
 - The original "URDF import fails" report could not be tied to a cause (no failing file was supplied).

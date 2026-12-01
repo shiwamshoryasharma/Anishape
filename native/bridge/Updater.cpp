@@ -4,6 +4,7 @@
 #include <winhttp.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 
@@ -32,30 +33,32 @@ template <class Sink>
 bool HttpGet(std::string url, uint64_t maxBytes, Sink&& sink, std::string* err) {
   HINTERNET ses = WinHttpOpen(L"Anishape-Updater/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!ses) { *err = "network unavailable"; return false; }
-  WinHttpSetTimeouts(ses, 8000, 8000, 20000, 30000);
+  WinHttpSetTimeouts(ses, 15000, 20000, 30000, 60000);
   struct Closer { HINTERNET h; ~Closer() { if (h) WinHttpCloseHandle(h); } } sc{ses};
   for (int hop = 0; hop < 6; ++hop) {
     if (!update::TrustedUrl(url)) { *err = "refused a non-GitHub or non-HTTPS address"; return false; }
     URL_COMPONENTSW uc{sizeof(uc)};
-    wchar_t host[256] = {}, path[2048] = {};
+    wchar_t host[256] = {}, path[4096] = {}, extra[4096] = {};  // release assets redirect to a CDN address with a long signed query string
     uc.lpszHostName = host; uc.dwHostNameLength = 255;
-    uc.lpszUrlPath = path; uc.dwUrlPathLength = 2047;
+    uc.lpszUrlPath = path; uc.dwUrlPathLength = 4095;
+    uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 4095;
     const std::wstring wurl = W(url);
     if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc)) { *err = "bad address"; return false; }
     HINTERNET con = WinHttpConnect(ses, host, uc.nPort, 0);
     if (!con) { *err = "cannot connect"; return false; }
     Closer cc{con};
-    HINTERNET req = WinHttpOpenRequest(con, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    const std::wstring target = std::wstring(path) + extra;  // path AND query
+    HINTERNET req = WinHttpOpenRequest(con, L"GET", target.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
     if (!req) { *err = "cannot open the request"; return false; }
     Closer cr{req};
     DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
     const wchar_t* hdr = L"Accept: application/vnd.github+json, application/octet-stream\r\n";
-    if (!WinHttpSendRequest(req, hdr, (DWORD)-1, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(req, nullptr)) { *err = "no response (offline?)"; return false; }
+    if (!WinHttpSendRequest(req, hdr, (DWORD)-1, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(req, nullptr)) { char b[96]; snprintf(b, sizeof b, "no response (offline?) [hop %d, WinHTTP error %lu]", hop, GetLastError()); *err = b; return false; }
     DWORD status = 0, sz = sizeof(status);
     WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
     if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
-      wchar_t loc[2048] = {};
+      wchar_t loc[4096] = {};
       DWORD ls = sizeof(loc) - sizeof(wchar_t);
       if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, loc, &ls, WINHTTP_NO_HEADER_INDEX)) { *err = "redirect without a target"; return false; }
       const int n = WideCharToMultiByte(CP_UTF8, 0, loc, -1, nullptr, 0, nullptr, nullptr);
