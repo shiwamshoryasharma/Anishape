@@ -173,6 +173,12 @@ class ViewportHost : public std::enable_shared_from_this<ViewportHost> {
         rings.Push(Json::MakeObject().Set("ok", rr).Set("px", (double)x).Set("py", (double)y).Set("px2", (double)x2).Set("py2", (double)y2));
       }
       o.Set("handles", std::move(handles)).Set("rings", std::move(rings));
+      {
+        float gx = 0, gy = 0;
+        bool have = false;
+        for (const auto& so : r.Scene()) if (so.id == r.Selected()) have = r.Project(so.position, &gx, &gy);  // the gizmo sits at the node origin, not at the geometry
+        o.Set("gizmoOrigin", Json::MakeObject().Set("ok", have).Set("px", (double)gx).Set("py", (double)gy));
+      }
       o.Set("gizmoMode", (double)(int)r.GetGizmoMode()).Set("gizmoLocal", r.GizmoLocal()).Set("gizmoActive", r.GizmoActive());
       o.Set("camera", Json::MakeObject().Set("yaw", (double)r.Camera().yaw).Set("pitch", (double)r.Camera().pitch)
                                          .Set("distance", (double)r.Camera().distance).Set("tx", (double)r.Camera().target.x)
