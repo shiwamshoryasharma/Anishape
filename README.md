@@ -31,7 +31,9 @@ You build links in 3D, attach joints with a click, tune materials, and drive the
 the UI or from your own scripts over a local API. When you are done, export to the formats
 your pipeline already uses.
 
-> **Alpha preview 2 (`0.1.0-alpha.2`): an experimental, partial build.** It contains the first
+> **Alpha 3 preview 1 (`0.1.0-alpha.3`): an experimental, partial build** with the first installer, URDF robot import and a standard desktop layout (docking and multi-window are **not** in it; see [the release notes](docs/releases/v0.1.0-alpha.3.md)).
+>
+> **Earlier: alpha preview 2 (`0.1.0-alpha.2`).** It contains the first
 > milestones (M0-M3) of the rewrite as a **native workbench** (`Anishape-Workbench.cmd`) next to the
 > legacy alpha-1 studio (`AnishapeStudio.exe`). The workbench is a real React Native Windows app with a
 > native DirectX 12 viewport, a C++ document engine, undo/redo, crash-safe save, native gizmos, mesh import
@@ -72,8 +74,9 @@ Run `Anishape-Workbench.cmd` (or `AnishapeStudio.exe --viewport-lab`):
 
 ## Install
 
-1. Download `Anishape-0.1.0-alpha.2-win-x64.zip` from the [latest release](https://github.com/shiwamshoryasharma/Anishape/releases) and verify the SHA-256 in the release notes.
-2. Unzip anywhere. Run `Anishape-Workbench.cmd` for the new native workbench, or `AnishapeStudio.exe` for the legacy alpha-1 studio.
+1. Download `Anishape-Setup-0.1.0-alpha.3-win-x64.exe` from the [latest release](https://github.com/shiwamshoryasharma/Anishape/releases), check its SHA-256 against the `.sha256` asset, and run it (per-user, no administrator rights, you choose the folder). A portable `.zip` is attached too.
+2. Start **Anishape** from the Start menu. `AnishapeStudio.exe` opens the native workbench; `AnishapeStudio.exe --legacy` (Start menu: "Anishape (legacy URDF studio)") opens the alpha-1 studio.
+3. **Updates:** the app checks this repository's releases after start (Help > Check for updates...; the automatic check can be switched off). A newer release with an installer shows an *Install and restart* banner; the download is verified against the release's SHA-256 file first. See `docs/releases/v0.1.0-alpha.3.md`.
 
 **Requirements**
 

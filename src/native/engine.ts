@@ -25,6 +25,11 @@ type Raw = {
   windowGeometry(): Promise<string>;
   viewportProbe(viewportId: string): Promise<string>;
   launchLegacy(): Promise<string>;
+  settingsGet(): Promise<string>;
+  settingsSet(json: string): Promise<string>;
+  updateCheck(version: string, prerelease: boolean): Promise<string>;
+  updateDownload(url: string, hashUrl: string, name: string): Promise<string>;
+  updateInstall(path: string): Promise<string>;
   quit(): void;
 };
 const raw = NativeModules.AnishapeEngine as Raw | undefined;
@@ -66,6 +71,7 @@ export type DocNode = {
   id: string; name: string; parent: string | null; kind: 'box' | 'cylinder' | 'sphere' | 'frame' | 'mesh' | 'part'; asset?: string; feature?: Feature;
   translation: V3; rotation: [number, number, number, number]; scale: V3; color: V3; roughness: number; metallic: number;
   visible?: boolean;  // absent = visible
+  joint?: Joint;      // robot link frames: the joint that attaches the link to its parent
 };
 /** Parametric part (see native/cad/Cad.h): sketch profiles extruded along the plane normal. Lengths in metres. */
 export type Profile =
@@ -73,6 +79,14 @@ export type Profile =
   | {kind: 'circle'; cx: number; cy: number; r: number; hole?: boolean}
   | {kind: 'polygon'; points: [number, number][]; hole?: boolean};
 export type Feature = {type: 'extrude'; sketch: {plane: 'XY' | 'XZ' | 'YZ'; offset?: number; profiles: Profile[]}; depth: number; symmetric?: boolean};
+
+/** Joint metadata stored on a robot link frame (native/io/UrdfImport.cpp). Angles in radians, lengths in metres. */
+export type Joint = {type: 'fixed' | 'revolute' | 'continuous' | 'prismatic'; name: string; axis: V3; limited: boolean; lower: number; upper: number; effort: number; velocity: number; q: number};
+export type ImportDiagnostic = {severity: 'info' | 'warning' | 'error'; code: string; stage: string; message: string; entity?: string; uri?: string; remedy?: string};
+export type ImportReport = {
+  status: 'ready' | 'partial' | 'failed'; graphValid: boolean; renderReady: boolean; dynamicsReady: boolean; source: string; robot: string; triangles: number;
+  counts: {links: number; joints: number; visuals: number; collisions: number; decodedMeshes: number; missingMeshes: number}; diagnostics: ImportDiagnostic[];
+};
 
 export type DocState = {
   meta: {projectId: string; name: string}; nodes: DocNode[]; revision: number; dirty: boolean;
@@ -88,6 +102,8 @@ export type DocumentEvent =
   | {type: 'selection.changed'; data: {ids: string[]}}
   | {type: 'deleteBlocked'; id: string; dependents: number}
   | {type: 'commandRejected'; code: string; message: string}
+  | {type: 'viewportPress'}
+  | {type: 'contextMenu'; target: 'object' | 'background'; id: string; x: number; y: number}
   | {type: 'shortcut'; name: 'save' | 'saveAs' | 'new' | 'open' | 'import'};
 
 let knownRevision = 0;
@@ -119,6 +135,12 @@ export const importMesh = async (path: string, opts: {unitScale?: number; upAxis
   return JSON.parse(await raw!.docCommandAsync(JSON.stringify({apiVersion: 1, requestId: `import-${Date.now()}`, type: 'scene.import', payload: {path, ...opts}, expectedRevision: knownRevision})));
 };
 
+/** robot.import: parses a URDF, resolves and decodes its meshes off the UI thread, then adds the robot in ONE undoable command. */
+export const importRobot = async (path: string, opts: {packageRoots?: Record<string, string>; allowAbsolute?: boolean; placement?: 'origin' | 'beside'} = {}): Promise<DocResponse> => {
+  await docState();
+  return JSON.parse(await raw!.docCommandAsync(JSON.stringify({apiVersion: 1, requestId: `urdf-${Date.now()}`, type: 'robot.import', payload: {path, ...opts}, expectedRevision: knownRevision})));
+};
+
 export type ProjectResult = {ok: boolean; error?: string; cancelled?: boolean; path?: string};
 export const projectNew = async (): Promise<ProjectResult> => JSON.parse(await raw!.projectNew());
 export const projectOpen = async (path = ''): Promise<ProjectResult> => JSON.parse(await raw!.projectOpen(path));
@@ -138,6 +160,15 @@ export const launchArgs = async (): Promise<string> => (raw ? raw.launchArgs() :
 export const writeReport = (json: string) => raw?.writeReport(json);
 export const testMinimizeRestore = async (): Promise<string> => (raw ? raw.testMinimizeRestore() : 'unavailable');
 export const quitApp = () => raw?.quit();
+export type Settings = {autoUpdateCheck?: boolean};
+export const settingsGet = async (): Promise<Settings> => { try { return raw ? JSON.parse(await raw.settingsGet()) : {}; } catch { return {}; } };
+export const settingsSet = async (s: Settings): Promise<boolean> => (raw ? JSON.parse(await raw.settingsSet(JSON.stringify(s))).ok : false);
+export type UpdateInfo = {ok: boolean; error?: string; current?: string; available?: boolean; version?: string; tag?: string; name?: string; notes?: string; installerName?: string; installerUrl?: string; hashUrl?: string; prerelease?: boolean};
+/** Looks at the GitHub releases of the project for a newer installable build (alpha builds are pre-releases, so they are included). */
+export const updateCheck = async (current: string): Promise<UpdateInfo> => (raw ? JSON.parse(await raw.updateCheck(current, true)) : {ok: false, error: 'native module unavailable'});
+export const updateDownload = async (u: UpdateInfo): Promise<{ok: boolean; error?: string; path?: string; sha256?: string}> => JSON.parse(await raw!.updateDownload(u.installerUrl!, u.hashUrl!, u.installerName!));
+/** Starts the verified installer silently and exits the app. */
+export const updateInstall = async (path: string): Promise<{ok: boolean; error?: string}> => JSON.parse(await raw!.updateInstall(path));
 /** Starts the alpha-1 studio (its own engine) as a separate process. */
 export const launchLegacy = async (): Promise<ProjectResult> => (raw ? JSON.parse(await raw.launchLegacy()) : {ok: false, error: 'native module unavailable'});
 /** --inputtest only: client-area origin on screen + DPI, and the viewport's on-screen anchors (see tools/test-input.ps1). */

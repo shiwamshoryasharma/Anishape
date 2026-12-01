@@ -8,7 +8,7 @@ A ZIP archive (stored entries only):
 manifest.json              { "format": "anishape", "schemaVersion": 1, "appVersion", "projectId", "name", "document": "document.json",
                              "assets": [ {"id": "<sha256>", "path": "assets/<sha256>.mesh", "kind": "mesh", "bytes": n} ], "units": {...} }
 document.json              { "meta": {projectId, name}, "nodes": [ {id, name, parent|null, kind, translation[3], rotation[4], scale[3], color[3],
-                             roughness, metallic, asset?, feature?, visible? (only written when false)} ] }
+                             roughness, metallic, asset?, feature?, visible? (only written when false), joint? (robot link frames)} ] }
 assets/<sha256>.mesh       one triangle mesh per file (own binary format "ANMESH01", see below)
 ```
 
@@ -54,3 +54,14 @@ Autosave: `%LOCALAPPDATA%\Anishape\recovery\<projectId>.autosave.anishape` (over
 | USD, FBX, URDF package | no | no | Milestones M4/M5. |
 
 Import safety: files over 768 MiB, XML with a DOCTYPE internal subset (entity declarations), element nesting over 512, more than 5000 mesh instances, network references, absolute paths and paths that leave the importing file's directory are refused or dropped with a warning. Textures are recorded by file name only; their pixels are not loaded or drawn yet (M5). Transparency is stored but drawn opaque.
+
+## Robot joints (alpha.3)
+
+A link frame imported from a URDF carries `joint`, the joint that attaches it to its parent:
+
+```json
+{"type":"revolute","name":"shoulder","axis":[0,0,1],"limited":true,"lower":-1.5708,"upper":1.5708,"effort":10,"velocity":2,
+ "origin":{"t":[0,0,0.1],"q":[0,0,0,1]},"q":0.0}
+```
+
+`type` is `fixed`, `revolute`, `continuous` or `prismatic` (planar and floating joints are stored as `fixed`). `origin` is the joint origin at q = 0 in the parent link frame (quaternion `x,y,z,w`), `q` the current position (radians or metres). The node's own `translation`/`rotation` always equal `origin * motion(q)`. Files without `joint` are unchanged; older readers ignore nothing they need because the field is optional.

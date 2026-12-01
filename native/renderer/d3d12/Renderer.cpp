@@ -721,7 +721,7 @@ void Renderer::Record(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE
     cl->IASetVertexBuffers(0, 1, &av);
     for (const auto& o : objects_) {
       if (o.shape != Shape::Frame) continue;
-      push(modelOf(o, false), o.id == selected_ ? XMFLOAT4{1, 1, 1, 1} : XMFLOAT4{0.8f, 0.8f, 0.8f, 1}, 0);
+      push(modelOf(o, true), o.id == selected_ ? XMFLOAT4{1, 1, 1, 1} : XMFLOAT4{0.8f, 0.8f, 0.8f, 1}, 0);  // the node scale sizes the axes (1 = the default 0.3 m triad)
       cl->DrawInstanced(6, 1, 0, 0);
     }
   }
@@ -733,7 +733,7 @@ void Renderer::Record(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE
     for (const auto& o : objects_) {
       if (o.id != selected_) continue;
       SceneObject b = o;
-      if (o.shape == Shape::Frame) b.size = {0.3f, 0.3f, 0.3f};
+      if (o.shape == Shape::Frame) b.size = {0.3f * o.size.x, 0.3f * o.size.x, 0.3f * o.size.x};
       b.size = {b.size.x * 1.004f, b.size.y * 1.004f, b.size.z * 1.004f};
       if (o.shape == Shape::Mesh && o.mesh) {  // unit cube -> mesh bounds (extent, then centre offset in the mesh's own space), then the node transform
         const auto& mb = *o.mesh;
@@ -1004,7 +1004,8 @@ uint32_t Renderer::Pick(float px, float py) const {
     XMStoreFloat3(&dv, ld);
     float ox[3] = {l.x, l.y, l.z};
     const float dd[3] = {dv.x, dv.y, dv.z};
-    float half[3] = {o.shape == Shape::Frame ? 0.15f : o.size.x / 2, o.shape == Shape::Frame ? 0.15f : o.size.y / 2, o.shape == Shape::Frame ? 0.15f : o.size.z / 2};
+    const float fh = 0.15f * o.size.x;  // frames: the pick box follows the (uniform) node scale
+    float half[3] = {o.shape == Shape::Frame ? fh : o.size.x / 2, o.shape == Shape::Frame ? fh : o.size.y / 2, o.shape == Shape::Frame ? fh : o.size.z / 2};
     if (isMesh)
       for (int k = 0; k < 3; ++k) { half[k] = (o.mesh->boundsMax[k] - o.mesh->boundsMin[k]) / 2; ox[k] -= (o.mesh->boundsMin[k] + o.mesh->boundsMax[k]) / 2; }
     float t0 = 0, t1 = 1e30f;

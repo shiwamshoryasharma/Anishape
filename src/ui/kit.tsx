@@ -47,7 +47,7 @@ export function TBtn({icon, shape, text, label, tip, onPress, active, disabled, 
     <View style={{zIndex: hover ? 70 : 1}}>
       <Pressable accessibilityRole="button" accessibilityLabel={a11y ?? label} accessibilityState={{disabled: !!disabled, selected: !!active}} onPress={disabled ? undefined : press(onPress)}
         onHoverIn={() => setHover(true)} onHoverOut={() => setHover(false)}
-        style={[{height: 30, minWidth: 30, paddingHorizontal: text ? 9 : 6, borderRadius: 7, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, borderWidth: 1, opacity: disabled ? 0.5 : 1,
+        style={[{height: 28, minWidth: 28, paddingHorizontal: text ? 8 : 5, borderRadius: 4, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, borderWidth: 1, opacity: disabled ? 0.5 : 1,
           backgroundColor: active ? tone + '22' : hover && !disabled ? T.hover : 'transparent', borderColor: active ? tone + '88' : 'transparent'}, style]}>
         {icon ? <Ico g={icon} size={15} color={fg} /> : null}
         {shape ? <ShapeIcon kind={shape} size={15} color={fg} /> : null}
@@ -65,7 +65,7 @@ export function Pill({label, active, onPress, a11y, tone = T.cyan, disabled, rea
   return (
     <View style={{zIndex: hover ? 70 : 1}}>
       <Pressable accessibilityRole="button" accessibilityLabel={a11y ?? label} accessibilityState={{disabled: !!disabled, selected: !!active}} onPress={disabled ? undefined : press(onPress)} onHoverIn={() => setHover(true)} onHoverOut={() => setHover(false)}
-        style={{height: 24, paddingHorizontal: 9, borderRadius: 6, justifyContent: 'center', opacity: disabled ? 0.5 : 1, borderWidth: 1, backgroundColor: active ? tone + '24' : hover && !disabled ? T.hover : 'transparent', borderColor: active ? tone + '88' : 'transparent'}}>
+        style={{height: 22, paddingHorizontal: 8, borderRadius: 4, justifyContent: 'center', opacity: disabled ? 0.5 : 1, borderWidth: 1, backgroundColor: active ? tone + '24' : hover && !disabled ? T.hover : 'transparent', borderColor: active ? tone + '88' : 'transparent'}}>
         <Text style={{color: disabled ? T.muted : active ? tone : T.text, fontSize: 11.5, fontWeight: '600'}}>{label}</Text>
       </Pressable>
       {hover && disabled && reason ? <Tip text={label} reason={reason} /> : null}
@@ -113,6 +113,41 @@ export function Num({label, value, onCommit, color = T.muted, group, step = 0.1,
   );
 }
 
+/** Horizontal slider that reports the start and end of a drag, so a whole drag can be ONE undo step. */
+export function RangeSlider({value, min, max, onStart, onChange, onEnd, label}: {value: number; min: number; max: number; onStart: () => void; onChange: (v: number) => void; onEnd: () => void; label: string}) {
+  const w = useRef(1);
+  const cb = useRef({onStart, onChange, onEnd, min, max});
+  cb.current = {onStart, onChange, onEnd, min, max};
+  const apply = (x: number) => { const t = Math.min(1, Math.max(0, x / w.current)); cb.current.onChange(cb.current.min + t * (cb.current.max - cb.current.min)); };
+  const pr = useRef(PanResponder.create({
+    onStartShouldSetPanResponder: () => true, onMoveShouldSetPanResponder: () => true, onPanResponderTerminationRequest: () => false,
+    onPanResponderGrant: e => { cb.current.onStart(); apply(e.nativeEvent.locationX); },
+    onPanResponderMove: e => apply(e.nativeEvent.locationX),
+    onPanResponderRelease: () => cb.current.onEnd(), onPanResponderTerminate: () => cb.current.onEnd(),
+  })).current;
+  const t = Math.min(1, Math.max(0, (value - min) / (max - min || 1)));
+  return (
+    <View accessible accessibilityRole="adjustable" accessibilityLabel={label} accessibilityValue={{text: value.toFixed(3)}} style={{height: 24, justifyContent: 'center'}} onLayout={e => { w.current = e.nativeEvent.layout.width; }}>
+      <View pointerEvents="none" style={{height: 4, borderRadius: 2, backgroundColor: T.border}}><View style={{width: `${t * 100}%`, height: 4, borderRadius: 2, backgroundColor: T.cyan}} /></View>
+      <View pointerEvents="none" style={{position: 'absolute', left: `${t * 100}%`, marginLeft: -7, width: 14, height: 14, borderRadius: 7, backgroundColor: T.text, borderWidth: 3, borderColor: T.cyan}} />
+      <View style={{position: 'absolute', left: 0, right: 0, top: 0, bottom: 0}} {...pr.panHandlers} />
+    </View>
+  );
+}
+
+/** A panel that throws while rendering shows its error here instead of blanking the whole window; it recovers when `resetKey` changes. */
+export class PanelBoundary extends React.Component<{children: React.ReactNode; resetKey?: string; name: string}, {error: string | null; key?: string}> {
+  state: {error: string | null; key?: string} = {error: null};
+  static getDerivedStateFromError(e: any) { return {error: String(e?.message ?? e)}; }
+  static getDerivedStateFromProps(p: {resetKey?: string}, s: {error: string | null; key?: string}) { return p.resetKey !== s.key ? {error: null, key: p.resetKey} : null; }
+  render() {
+    if (this.state.error) {
+      return <View accessibilityLabel={`${this.props.name} error`} style={{padding: 12, gap: 4}}><Text style={{color: T.danger, fontSize: 12, fontWeight: '700'}}>The {this.props.name} panel failed to draw</Text><Text style={{color: T.text2, fontSize: 11.5}}>{this.state.error}</Text></View>;
+    }
+    return this.props.children;
+  }
+}
+
 export const Row = ({children, gap = 6}: {children: React.ReactNode; gap?: number}) => <View style={{flexDirection: 'row', gap, alignItems: 'center'}}>{children}</View>;
 
 export function SearchField({value, onChange, placeholder, a11y, onSubmit, width}: {value: string; onChange: (v: string) => void; placeholder: string; a11y: string; onSubmit?: () => void; width?: number}) {
@@ -154,7 +189,7 @@ export function Btn({label, onPress, tone = T.cyan, active, disabled, reason, ic
   return (
     <View style={{zIndex: hover ? 70 : 1}}>
       <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{disabled: !!disabled}} onPress={disabled ? undefined : press(onPress)} onHoverIn={() => setHover(true)} onHoverOut={() => setHover(false)}
-        style={{height: 30, paddingHorizontal: 12, borderRadius: 7, flexDirection: 'row', gap: 6, alignItems: 'center', justifyContent: 'center', borderWidth: 1, opacity: disabled ? 0.5 : 1,
+        style={{height: 28, paddingHorizontal: 12, borderRadius: 4, flexDirection: 'row', gap: 6, alignItems: 'center', justifyContent: 'center', borderWidth: 1, opacity: disabled ? 0.5 : 1,
           backgroundColor: active ? tone + '26' : hover && !disabled ? T.hover : T.raised, borderColor: active ? tone : T.border}}>
         {icon ? <Ico g={icon} size={13} color={active ? tone : T.text} /> : null}
         <Text style={{color: active ? tone : T.text, fontSize: 12, fontWeight: '600'}}>{label}</Text>
@@ -181,24 +216,51 @@ export function Splitter({dir, onStart, onResize}: {dir: 'v' | 'h'; onStart: () 
   );
 }
 
-export type MenuItem = {label: string; hint?: string; onPress?: () => void; disabled?: boolean; reason?: string; divider?: boolean; check?: boolean; icon?: string};
+export type MenuItem = {label: string; hint?: string; onPress?: () => void; disabled?: boolean; reason?: string; divider?: boolean; check?: boolean; icon?: string; children?: MenuItem[]; header?: boolean};
 
-export function MenuPopover({x, y, items, onClose, right}: {x: number; y: number; items: MenuItem[]; onClose: () => void; right?: boolean}) {
+/** A menu column. Items with `children` open a submenu to the right on hover (nested menus as in the context menus of DCC tools). */
+export function MenuList({items, onClose, width = 250}: {items: MenuItem[]; onClose: () => void; width?: number}) {
   const [hot, setHot] = useState(-1);
   return (
-    <View style={{position: 'absolute', top: y, ...(right ? {right: x} : {left: x}), width: 270, padding: 4, borderRadius: 10, backgroundColor: T.raised, borderWidth: 1, borderColor: T.border, zIndex: 95, boxShadow: '0 12px 32px #000000b0'} as any}>
-      {items.map((it, i) => it.divider ? <View key={i} style={{height: 1, backgroundColor: T.border, marginVertical: 4}} /> : (
-        <Pressable key={i} accessibilityRole="menuitem" accessibilityLabel={it.label} accessibilityState={{disabled: !!it.disabled}} onHoverIn={() => setHot(i)} onHoverOut={() => setHot(-1)}
-          onPress={it.disabled ? undefined : () => { onClose(); it.onPress?.(); focusViewport.fn(); }}
-          style={{minHeight: 30, paddingVertical: 4, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, borderRadius: 6, opacity: it.disabled ? 0.55 : 1, backgroundColor: hot === i && !it.disabled ? T.cyan + '22' : 'transparent'}}>
-          <View style={{width: 20}}>{it.check ? <Ico g={G.check} size={12} color={T.cyan} /> : it.icon ? <Ico g={it.icon} size={13} color={T.text2} /> : null}</View>
-          <View style={{flex: 1}}>
-            <Text style={{color: T.text, fontSize: 12.5}}>{it.label}</Text>
-            {it.disabled && it.reason ? <Text style={{color: T.orange, fontSize: 10.5}}>{it.reason}</Text> : null}
-          </View>
-          {it.hint ? <Text style={{color: T.muted, fontSize: 11}}>{it.hint}</Text> : null}
-        </Pressable>
+    <View style={{width, padding: 4, borderRadius: 6, backgroundColor: T.raised, borderWidth: 1, borderColor: T.border, boxShadow: '0 10px 28px #000000b0'} as any}>
+      {items.map((it, i) => it.divider ? <View key={i} style={{height: 1, backgroundColor: T.border, marginVertical: 4}} /> : it.header ? (
+        <Text key={i} style={{color: T.muted, fontSize: 10.5, fontWeight: '700', letterSpacing: 0.6, paddingHorizontal: 8, paddingVertical: 4}}>{it.label.toUpperCase()}</Text>
+      ) : (
+        <View key={i} style={{zIndex: hot === i ? 5 : 1}}>
+          <Pressable accessibilityRole="menuitem" accessibilityLabel={it.label} accessibilityState={{disabled: !!it.disabled, expanded: it.children ? hot === i : undefined}}
+            onHoverIn={() => setHot(i)}
+            onPress={it.disabled || it.children ? undefined : () => { onClose(); it.onPress?.(); focusViewport.fn(); }}
+            style={{minHeight: 28, paddingVertical: 3, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6, borderRadius: 4, opacity: it.disabled ? 0.55 : 1, backgroundColor: hot === i && !it.disabled ? T.hover : 'transparent'}}>
+            <View style={{width: 22}}>{it.check ? <Ico g={G.check} size={12} color={T.cyan} /> : it.icon ? <Ico g={it.icon} size={13} color={T.text2} /> : null}</View>
+            <View style={{flex: 1}}>
+              <Text style={{color: T.text, fontSize: 12.5}}>{it.label}</Text>
+              {it.disabled && it.reason ? <Text style={{color: T.orange, fontSize: 10.5}}>{it.reason}</Text> : null}
+            </View>
+            {it.hint ? <Text style={{color: T.muted, fontSize: 11}}>{it.hint}</Text> : null}
+            {it.children ? <Ico g={G.right} size={10} color={T.muted} /> : null}
+          </Pressable>
+          {it.children && hot === i ? <View style={{position: 'absolute', left: width - 12, top: -5}}><MenuList items={it.children} onClose={onClose} width={width} /></View> : null}
+        </View>
       ))}
+    </View>
+  );
+}
+
+/** Menu anchored at window coordinates (x from the left, or from the right when `right`). Rendered at the root, above the native viewport. */
+export function MenuPopover({x, y, items, onClose, right, width}: {x: number; y: number; items: MenuItem[]; onClose: () => void; right?: boolean; width?: number}) {
+  return <View style={{position: 'absolute', top: y, ...(right ? {right: x} : {left: x}), zIndex: 95}}><MenuList items={items} onClose={onClose} width={width} /></View>;
+}
+
+/** Flat panel tab: text with an underline when active (docked editors), not a pill. */
+export function PanelTab({label, on, onPress, disabled, reason, a11y}: {label: string; on: boolean; onPress: () => void; disabled?: boolean; reason?: string; a11y?: string}) {
+  const [hover, setHover] = useState(false);
+  return (
+    <View style={{zIndex: hover ? 70 : 1}}>
+      <Pressable accessibilityRole="tab" accessibilityLabel={a11y ?? `${label} tab`} accessibilityState={{selected: on, disabled: !!disabled}} onPress={disabled ? undefined : press(onPress)} onHoverIn={() => setHover(true)} onHoverOut={() => setHover(false)}
+        style={{height: 28, paddingHorizontal: 10, justifyContent: 'center', borderBottomWidth: 2, borderBottomColor: on ? T.cyan : 'transparent', backgroundColor: hover && !on && !disabled ? T.hover : 'transparent', opacity: disabled ? 0.5 : 1}}>
+        <Text style={{color: on ? T.text : T.text2, fontSize: 12, fontWeight: on ? '600' : '400'}}>{label}</Text>
+      </Pressable>
+      {hover && disabled && reason ? <Tip text={label} reason={reason} /> : null}
     </View>
   );
 }

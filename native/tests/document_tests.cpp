@@ -11,6 +11,7 @@
 #include <string>
 
 #include "../core/DocumentService.h"
+#include "../core/Update.h"
 #include "../persistence/Archive.h"
 #include "../persistence/Project.h"
 #include "../bridge/SceneBuild.h"
@@ -187,6 +188,34 @@ int main() {
     s.Execute(Req(s, "scene.node.delete", Json::MakeObject().Set("id", a).Set("cascade", true)));
     CHECK(s.Selection().empty(), "deleting a selected node clears it from the selection");
     CHECK(!s.Execute(Req(s, "scene.select", Json::MakeObject().Set("ids", Json(Json::Array{NewUuid()})))).ok, "selecting an unknown id is rejected");
+  }
+
+  printf("== update feed logic\n");
+  {
+    using namespace anishape::update;
+    auto V = [](const char* s) { return ParseVersion(s); };
+    CHECK(V("0.1.0-alpha.3").ok && V("v0.1.0-alpha.3").ok && !V("0.1").ok && !V("x.y.z").ok && !V("1.2.3.4").ok, "version strings parse (leading v allowed), junk is rejected");
+    CHECK(Compare(V("0.1.0-alpha.2"), V("0.1.0-alpha.3")) < 0 && Compare(V("0.1.0-alpha.10"), V("0.1.0-alpha.9")) > 0, "alpha.10 is newer than alpha.9 (numeric identifiers)");
+    CHECK(Compare(V("0.1.0"), V("0.1.0-alpha.9")) > 0 && Compare(V("0.1.0-alpha.9"), V("0.1.0-beta.1")) < 0 && Compare(V("0.2.0-alpha.1"), V("0.1.9")) > 0, "release > pre-release; alpha < beta; minor beats patch");
+    CHECK(Compare(V("0.1.0-alpha"), V("0.1.0-alpha.1")) < 0 && Compare(V("1.0.0+build5"), V("1.0.0")) == 0, "shorter pre-release is lower; build metadata is ignored");
+    const char* feed = R"([
+      {"tag_name":"v0.1.0-alpha.5","draft":true,"prerelease":true,"assets":[{"name":"Anishape-Setup-0.1.0-alpha.5-win-x64.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.1.0-alpha.5/Anishape-Setup-0.1.0-alpha.5-win-x64.exe"}]},
+      {"tag_name":"v0.1.0-alpha.4","draft":false,"prerelease":true,"name":"alpha 4","body":"notes","assets":[
+        {"name":"Anishape-Setup-0.1.0-alpha.4-win-x64.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.1.0-alpha.4/Anishape-Setup-0.1.0-alpha.4-win-x64.exe"}]},
+      {"tag_name":"v0.1.0-alpha.3","draft":false,"prerelease":true,"name":"alpha 3","assets":[
+        {"name":"Anishape-Setup-0.1.0-alpha.3-win-x64.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.1.0-alpha.3/Anishape-Setup-0.1.0-alpha.3-win-x64.exe"},
+        {"name":"Anishape-Setup-0.1.0-alpha.3-win-x64.exe.sha256","browser_download_url":"https://github.com/o/r/releases/download/v0.1.0-alpha.3/Anishape-Setup-0.1.0-alpha.3-win-x64.exe.sha256"}]},
+      {"tag_name":"v0.1.0-alpha.2","draft":false,"prerelease":true,"assets":[{"name":"Anishape-0.1.0-alpha.2-win-x64.zip","browser_download_url":"https://github.com/o/r/releases/download/v0.1.0-alpha.2/x.zip"}]}])";
+    std::string e;
+    const Json j = Json::Parse(feed, &e);
+    Candidate c;
+    CHECK(PickRelease(j, "0.1.0-alpha.2", true, &c) && c.version == "0.1.0-alpha.3" && !c.hashUrl.empty(), "picks the newest release that has an installer AND a checksum (skips the draft and the one without a .sha256)");
+    CHECK(!PickRelease(j, "0.1.0-alpha.3", true, &c), "nothing to offer when already on the newest installable release");
+    CHECK(!PickRelease(j, "0.1.0-alpha.2", false, &c), "pre-releases are not offered when they are excluded");
+    const Json evil = Json::Parse(R"([{"tag_name":"v9.0.0","assets":[{"name":"Anishape-Setup-9.0.0-win-x64.exe","browser_download_url":"https://evil.example/Anishape-Setup-9.0.0-win-x64.exe"},{"name":"Anishape-Setup-9.0.0-win-x64.exe.sha256","browser_download_url":"https://evil.example/x"}]}])", &e);
+    CHECK(!PickRelease(evil, "0.1.0", true, &c), "assets hosted outside GitHub are never offered");
+    CHECK(!TrustedUrl("http://github.com/x") && !TrustedUrl("https://github.com.evil.com/x") && TrustedUrl("https://objects.githubusercontent.com/a"), "only https GitHub hosts are trusted");
+    CHECK(ParseSha256File("D2787B18E9E0BDEC3801EEA7EE8402E4F7202603ACAEA1AC149E18161A28739C  file.exe\n") == "d2787b18e9e0bdec3801eea7ee8402e4f7202603acaea1ac149e18161a28739c" && ParseSha256File("xyz").empty() && ParseSha256File(std::string(64, 'g')).empty(), "a .sha256 file is parsed strictly");
   }
 
   printf("== duplicate and visibility\n");

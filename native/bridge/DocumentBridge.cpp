@@ -6,6 +6,8 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <future>
 #include <mutex>
 #include <thread>
@@ -96,7 +98,7 @@ std::string PickPath(bool save, const std::string& suggested, int kind = 0) {
         dlg->GetOptions(&opts);
         dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | (save ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST));
         COMDLG_FILTERSPEC projectSpec[] = {{L"Anishape project (*.anishape)", L"*.anishape"}};
-        COMDLG_FILTERSPEC meshSpec[] = {{L"3D models (*.stl;*.obj;*.gltf;*.glb;*.dae;*.step;*.stp)", L"*.stl;*.obj;*.gltf;*.glb;*.dae;*.step;*.stp"}, {L"All files", L"*.*"}};
+        COMDLG_FILTERSPEC meshSpec[] = {{L"3D models and robots (*.stl;*.obj;*.gltf;*.glb;*.dae;*.step;*.stp;*.urdf)", L"*.stl;*.obj;*.gltf;*.glb;*.dae;*.step;*.stp;*.urdf"}, {L"All files", L"*.*"}};
         COMDLG_FILTERSPEC stepSpec[] = {{L"STEP (*.step)", L"*.step;*.stp"}};
         COMDLG_FILTERSPEC stlSpec[] = {{L"STL (*.stl)", L"*.stl"}};
         if (kind == 1) dlg->SetFileTypes(2, meshSpec);
@@ -135,6 +137,28 @@ std::string PickExportFile(int kind, const std::string& suggested) {
 std::string PickMeshFile() {
   const std::string p = PickPath(false, "", 1);
   return p.empty() ? Fail("cancelled", true) : Ok(Json::MakeObject().Set("path", p));
+}
+
+std::string SettingsGet() {
+  std::error_code ec;
+  const auto p = persist::DefaultRecoveryDir().parent_path() / "settings.json";
+  std::ifstream f(p, std::ios::binary);
+  if (!f) return "{}";
+  std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  std::string perr;
+  return core::Json::Parse(s, &perr).IsObject() && perr.empty() && s.size() < (1 << 16) ? s : std::string("{}");
+}
+
+std::string SettingsSet(const std::string& json) {
+  std::string perr;
+  if (json.size() > (1 << 16) || !core::Json::Parse(json, &perr).IsObject() || !perr.empty()) return Fail("settings must be a JSON object");
+  std::error_code ec;
+  const auto p = persist::DefaultRecoveryDir().parent_path() / "settings.json";
+  fs::create_directories(p.parent_path(), ec);
+  const auto tmp = p.parent_path() / "settings.json.tmp";
+  { std::ofstream f(tmp, std::ios::binary | std::ios::trunc); f.write(json.data(), (std::streamsize)json.size()); if (!f) return Fail("cannot write settings"); }
+  fs::rename(tmp, p, ec);
+  return ec ? Fail("cannot write settings") : Ok();
 }
 
 std::string ProjectNew() {

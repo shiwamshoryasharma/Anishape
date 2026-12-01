@@ -2,7 +2,7 @@
 import React, {useMemo, useState} from 'react';
 import {FlatList, Pressable, ScrollView, Text, TextInput, View} from 'react-native';
 import type {DocNode, Feature} from '../native/engine';
-import {Badge, Btn, focusViewport, EmptyState, Ico, Num, Row, SearchField, Section, ShapeIcon, StatusPill, TBtn} from './kit';
+import {Badge, Btn, focusViewport, EmptyState, Ico, Num, RangeSlider, Row, SearchField, Section, ShapeIcon, StatusPill, TBtn} from './kit';
 import {G, T} from './tokens';
 import {Ctx, REASON} from './types';
 
@@ -182,6 +182,33 @@ export function Inspector({c}: {c: Ctx}) {
   );
 }
 
+// ---------------------------------------------------------------- joint (robot link selected)
+export function JointPanel({c}: {c: Ctx}) {
+  const sel = c.sel;
+  const j = sel?.joint;
+  if (!sel || !j) { return <EmptyState icon={G.link} title="No robot link selected" body="Import a URDF, then select one of its links in the Scene to move its joint." />; }
+  const rot = j.type === 'revolute' || j.type === 'continuous';
+  const moves = rot || j.type === 'prismatic';
+  const toUi = (v: number) => (rot ? rad2deg(v) : v);
+  const fromUi = (v: number) => (rot ? deg2rad(v) : v);
+  const lo = j.limited ? j.lower : rot ? -Math.PI : -1, hi = j.limited ? j.upper : rot ? Math.PI : 1;
+  return (
+    <ScrollView contentContainerStyle={{padding: 14, gap: 4}}>
+      <Section title={j.name || sel.name}>
+        <Row><Badge text={j.type} color={T.orange} /><Text style={{color: T.text2, fontSize: 12}}>axis {j.axis.map(v => v.toFixed(2)).join(', ')}</Text></Row>
+        {moves ? (<>
+          <Num group="Joint position" label={rot ? '°' : 'm'} value={toUi(j.q)} step={rot ? 5 : 0.05}
+            onCommit={v => c.a.setJoint(sel.id, j.limited ? Math.min(hi, Math.max(lo, fromUi(v))) : fromUi(v))} />
+          <RangeSlider label="Joint position slider" value={j.q} min={lo} max={hi} onStart={c.a.jointBegin} onChange={v => c.a.setJoint(sel.id, v)} onEnd={c.a.jointEnd} />
+          <Row><Btn label="Zero" onPress={() => c.a.setJoint(sel.id, 0)} /></Row>
+          <Text style={{color: T.muted, fontSize: 11.5}}>{j.limited ? `limits ${toUi(j.lower).toFixed(1)} to ${toUi(j.upper).toFixed(1)} ${rot ? '°' : 'm'}` : 'no limits'} · effort {j.effort} · velocity {j.velocity}</Text>
+        </>) : <Text style={{color: T.text2, fontSize: 12}}>This joint is fixed.</Text>}
+        <Text style={{color: T.orange, fontSize: 11.5}}>This is a kinematic preview of the pose, not a physics simulation.</Text>
+      </Section>
+    </ScrollView>
+  );
+}
+
 export function MaterialPanel({c}: {c: Ctx}) {
   const sel = c.sel;
   if (!sel) { return <EmptyState icon={G.color} title="No object selected" body="Select an object to change its colour, roughness and metallic factor." />; }
@@ -233,10 +260,28 @@ export function ConsolePanel({c}: {c: Ctx}) {
   );
 }
 
+export function ImportReportView({r}: {r: NonNullable<Ctx['report']>}) {
+  const tone = r.status === 'ready' ? T.success : r.status === 'partial' ? T.orange : T.danger;
+  const c = r.counts;
+  return (
+    <View style={{gap: 3}}>
+      <Row><StatusPill text={`${r.robot || r.source}: ${r.status}`} tone={tone} dot={tone} />
+        <Text style={{color: T.text2, fontSize: 11.5}}>{c.links} links · {c.joints} joints · {c.visuals} visuals · {c.collisions} collisions · meshes {c.decodedMeshes} decoded / {c.missingMeshes} missing · {r.triangles.toLocaleString()} triangles</Text></Row>
+      <Text style={{color: r.graphValid && r.renderReady ? T.success : T.muted, fontSize: 11.5}}>{r.graphValid && r.renderReady ? 'Ready for kinematic preview (joint positions can be set).' : 'Not ready for kinematic preview.'}  Dynamics: not available in this build.</Text>
+      {r.diagnostics.length === 0 ? <Text style={{color: T.muted, fontSize: 11.5}}>No diagnostics.</Text> : r.diagnostics.map((d, i) => (
+        <Text key={i} style={{color: d.severity === 'error' ? T.danger : d.severity === 'warning' ? T.orange : T.text2, fontSize: 11.5, lineHeight: 17}}>
+          {d.severity.toUpperCase()} {d.code} [{d.stage}]{d.entity ? ` ${d.entity}:` : ''} {d.message}{d.uri ? `  (${d.uri})` : ''}{d.remedy ? `  Fix: ${d.remedy}` : ''}
+        </Text>
+      ))}
+    </View>
+  );
+}
+
 export function DiagnosticsPanel({c}: {c: Ctx}) {
   const t = c.t;
   return (
     <ScrollView contentContainerStyle={{padding: 12, gap: 4}}>
+      {c.report ? (<><Text style={{color: T.text, fontSize: 12.5, fontWeight: '700'}}>Last robot import</Text><ImportReportView r={c.report} /></>) : null}
       <Text style={{color: T.text, fontSize: 12.5, fontWeight: '700'}}>Renderer</Text>
       {t ? (<>
         <Text style={{color: T.text2, fontSize: 11.5}}>{t.adapter} · {t.width}×{t.height} · VRAM {t.vramUsedMB}/{t.vramBudgetMB} MB</Text>
@@ -304,7 +349,8 @@ export function HomePanel({c}: {c: Ctx}) {
     ['Native DirectX 12 viewport', t ? `ready on ${t.adapter}` : 'starting', t ? T.success : T.orange],
     ['Mesh import (STL, OBJ, glTF/GLB, COLLADA)', 'available', T.success],
     ['CAD kernel: sketch + extrude, STEP/STL export, STEP import', c.cad ? 'available' : 'not in this build', c.cad ? T.success : T.orange],
-    ['Robot links, joints, URDF (new document)', 'not available - milestone M4', T.muted],
+    ['URDF robot import (primitives, STL, OBJ, glTF, COLLADA visuals) and joint preview', 'available', T.success],
+    ['Creating new links and joints, collision and inertia editing', 'not available - milestone M4', T.muted],
     ['Physics simulation', 'not available - milestone M6', T.muted],
     ['Scripting', 'not available', T.muted],
     ['USD / FBX exchange, texture pixels', 'not available - milestone M5', T.muted],

@@ -19,7 +19,7 @@ static std::vector<uint8_t> Bytes(const std::string& s) { return std::vector<uin
 
 std::vector<uint8_t> SerializeProject(const Document& doc) {
   Json manifest = Json::MakeObject();
-  manifest.Set("format", "anishape").Set("schemaVersion", kSchemaVersion).Set("appVersion", "0.1.0-alpha.2");
+  manifest.Set("format", "anishape").Set("schemaVersion", kSchemaVersion).Set("appVersion", "0.1.0-alpha.3");
   Json assetList = Json::MakeArray();
   std::vector<ArchiveEntry> entries;
   for (const auto& id : doc.ReferencedAssets()) {

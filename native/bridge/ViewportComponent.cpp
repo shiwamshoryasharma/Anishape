@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <map>
@@ -22,6 +23,7 @@
 #include "../renderer/d3d12/Renderer.h"
 #include "../renderer/d3d12/D3D11Interop.h"
 #include "DocumentBridge.h"
+#include "Updater.h"
 #include "SceneBuild.h"
 #include <winrt/Microsoft.Graphics.DirectX.h>
 
@@ -513,6 +515,7 @@ void WireInput(const rn::ComponentView& view, ViewState* st) {
     st->down[2] = p.IsRightButtonPressed();
     st->last = st->downPos = pt.Position();
     st->dragged = false;
+    EmitDoc("{\"type\":\"viewportPress\"}");  // JS closes any open menu: clicks on the native surface never reach RN's own dismiss layer
     sender.as<rn::Composition::ComponentView>().CapturePointer(a.Pointer());
     if (st->down[0] && st->host) {  // a press on a gizmo handle starts a drag (decided on the render thread)
       const float s = st->host->Scale(), px = pt.Position().X * s, py = pt.Position().Y * s;
@@ -545,9 +548,20 @@ void WireInput(const rn::ComponentView& view, ViewState* st) {
   });
   view.PointerReleased([st, tag](auto const& sender, input::PointerRoutedEventArgs const& a) {
     auto pt = a.GetCurrentPoint(tag);
-    const bool wasLeft = st->down[0], dragged = st->dragged;
+    const bool wasLeft = st->down[0], wasRight = st->down[2], dragged = st->dragged;
     st->down[0] = st->down[1] = st->down[2] = false;
     sender.as<rn::Composition::ComponentView>().ReleasePointerCapture(a.Pointer());
+    if (wasRight && !dragged && st->host) {  // a right CLICK (not a pan): resolve the target under the pointer, then ask JS to show the context menu there
+      const float s = st->host->Scale(), px = pt.Position().X * s, py = pt.Position().Y * s, dx = pt.Position().X, dy = pt.Position().Y;
+      auto host = st->host;
+      host->Post([px, py, dx, dy, host](Renderer& r) {
+        const uint32_t hit = r.Pick(px, py);
+        if (hit != r.Selected()) host->SelectRuntime(hit);  // an unselected target becomes the selection; the background clears it (no stale target)
+        char buf[320];
+        snprintf(buf, sizeof buf, "{\"type\":\"contextMenu\",\"target\":\"%s\",\"id\":\"%s\",\"x\":%.1f,\"y\":%.1f}", hit ? "object" : "background", bridge::UuidOf(hit).c_str(), dx, dy);
+        EmitDoc(buf);
+      });
+    }
     if (wasLeft && st->host) {
       const float s = st->host->Scale(), px = pt.Position().X * s, py = pt.Position().Y * s;
       auto host = st->host;
@@ -715,6 +729,33 @@ struct AnishapeEngineModule {
       Sleep(700);
       p.Resolve(wasIconic ? "minimized-and-restored" : "not-minimized");
     }).detach();
+  }
+
+  REACT_METHOD(SettingsGetM, L"settingsGet")
+  void SettingsGetM(rn::ReactPromise<std::string>&& p) noexcept { p.Resolve(bridge::SettingsGet()); }
+  REACT_METHOD(SettingsSetM, L"settingsSet")
+  void SettingsSetM(std::string json, rn::ReactPromise<std::string>&& p) noexcept { p.Resolve(bridge::SettingsSet(json)); }
+
+  /// Auto-update (see Updater.h). The network work runs on its own thread.
+  REACT_METHOD(UpdateCheckM, L"updateCheck")
+  void UpdateCheckM(std::string version, bool pre, rn::ReactPromise<std::string>&& p) noexcept {
+    std::thread([p = std::move(p), version = std::move(version), pre]() mutable { p.Resolve(bridge::UpdateCheck(version, pre)); }).detach();
+  }
+  REACT_METHOD(UpdateDownloadM, L"updateDownload")
+  void UpdateDownloadM(std::string url, std::string hashUrl, std::string name, rn::ReactPromise<std::string>&& p) noexcept {
+    std::thread([p = std::move(p), url = std::move(url), hashUrl = std::move(hashUrl), name = std::move(name)]() mutable {
+      wchar_t exe[MAX_PATH];
+      GetModuleFileNameW(nullptr, exe, MAX_PATH);
+      const auto dir = (std::filesystem::path(exe).parent_path() / L"updates").u8string();  // beside the install, so nothing is written to another drive
+      p.Resolve(bridge::UpdateDownload(url, hashUrl, name, std::string(dir.begin(), dir.end())));
+    }).detach();
+  }
+  REACT_METHOD(UpdateInstallM, L"updateInstall")
+  void UpdateInstallM(std::string path, rn::ReactPromise<std::string>&& p) noexcept {
+    const std::string r = bridge::UpdateInstall(path);
+    const bool ok = r.find("\"ok\":true") != std::string::npos;
+    p.Resolve(r);
+    if (ok) std::thread([] { Sleep(700); ExitProcess(0); }).detach();  // the installer replaces our files: leave the way
   }
 
   /// Starts the alpha-1 studio (its own Rust engine) as a separate process: `AnishapeStudio.exe --legacy`.

@@ -6,6 +6,7 @@
 #include <set>
 
 #include "../io/MeshImport.h"
+#include "../io/UrdfImport.h"
 
 namespace anishape::core {
 
@@ -22,6 +23,7 @@ struct DocumentService::Ctx {
   std::string errCode, errMsg;
   Json errDetails;
   std::shared_ptr<io::StagedImport> staged;  // scene.import: parsed BEFORE the document lock is taken
+  std::shared_ptr<io::StagedRobot> robot;    // robot.import: parsed and its meshes decoded BEFORE the lock
   std::string stageErr, stageCode = "IMPORT_FAILED";
   CadOutcome cad;  // geometry.*: built BEFORE the document lock is taken
   bool cadRan = false;
@@ -180,7 +182,7 @@ bool ParseImportOptions(const Json& p, io::ImportOptions* opt, std::string* err)
 bool IsMutating(const std::string& t) {
   return t == "scene.node.create" || t == "scene.node.transform" || t == "scene.node.rename" || t == "scene.node.material" || t == "scene.node.reparent" ||
          t == "scene.node.delete" || t == "project.rename" || t == "scene.import" || t == "geometry.extrude.create" || t == "geometry.feature.update" ||
-         t == "scene.node.duplicate" || t == "scene.node.visibility";
+         t == "scene.node.duplicate" || t == "scene.node.visibility" || t == "robot.import" || t == "robot.joint.set";
 }
 
 }  // namespace
@@ -215,6 +217,16 @@ Response DocumentService::Execute(const Request& r) {
     std::transform(e.begin(), e.end(), e.begin(), [](unsigned char ch) { return (char)std::tolower(ch); });
     return e == ".step" || e == ".stp";
   };
+  if (r.type == "robot.import") {  // URDF: parse, validate, resolve and decode every mesh outside the document lock
+    auto sr = std::make_shared<io::StagedRobot>();
+    io::UrdfOptions uo;
+    uo.allowAbsolute = r.payload["allowAbsolute"].AsBool();
+    for (const auto& [k, v] : r.payload["packageRoots"].AsObject()) if (v.IsString()) uo.packageRoots[k] = std::filesystem::path(std::u8string(v.AsString().begin(), v.AsString().end()));
+    const std::string f8 = r.payload["path"].AsString();
+    if (f8.empty()) c.stageErr = "path is required";
+    else if (!io::ImportUrdfFile(std::filesystem::path(std::u8string(f8.begin(), f8.end())), uo, sr.get(), &c.stageErr)) c.stageCode = "IMPORT_FAILED";
+    else c.robot = std::move(sr);
+  }
   if (r.type == "scene.import" && stepExt(r.payload["path"].AsString())) {  // STEP goes through the CAD kernel, then the same staged merge
     if (!cadImportStep) { c.stageErr = "this build cannot read STEP files (no CAD kernel)"; c.stageCode = "UNSUPPORTED"; }
     else {
@@ -699,6 +711,110 @@ bool DocumentService::Dispatch(const Request& r, Ctx& c, Response&) {
     c.result = Json::MakeObject().Set("id", copies.front().id).Set("name", copies.front().name);
     c.mutated = true;
     selection_ = {copies.front().id};
+    return true;
+  }
+  if (t == "robot.import") {
+    if (!c.robot) return err("IMPORT_FAILED", c.stageErr.empty() ? "import failed" : c.stageErr);
+    const io::StagedRobot& rb = *c.robot;
+    Json report = Json::MakeObject();
+    report.Set("status", rb.status).Set("graphValid", rb.graphValid).Set("renderReady", rb.renderReady).Set("dynamicsReady", false).Set("source", rb.sourceFile).Set("robot", rb.name);
+    report.Set("counts", Json::MakeObject().Set("links", (uint64_t)rb.links).Set("joints", (uint64_t)rb.joints).Set("visuals", (uint64_t)rb.visuals).Set("collisions", (uint64_t)rb.collisions)
+                           .Set("decodedMeshes", (uint64_t)rb.meshesDecoded).Set("missingMeshes", (uint64_t)rb.meshesMissing));
+    report.Set("triangles", (uint64_t)rb.triangles);
+    Json dj = Json::MakeArray();
+    std::string firstError;
+    for (const auto& d : rb.diags) {
+      Json o = Json::MakeObject();
+      o.Set("severity", d.severity).Set("code", d.code).Set("stage", d.stage).Set("message", d.message);
+      if (!d.entity.empty()) o.Set("entity", d.entity);
+      if (!d.uri.empty()) o.Set("uri", d.uri);
+      if (!d.remedy.empty()) o.Set("remedy", d.remedy);
+      dj.Push(std::move(o));
+      if (firstError.empty() && d.severity == "error") firstError = d.code + ": " + d.message;
+    }
+    report.Set("diagnostics", std::move(dj));
+    if (rb.status == "failed" || rb.nodes.empty()) return err("IMPORT_FAILED", firstError.empty() ? "the URDF contains nothing that can be shown" : firstError, Json::MakeObject().Set("report", report));
+    Vec3 base{0, 0, 0};
+    if (p["placement"].IsString() && p["placement"].AsString() == "beside" && !doc_.nodes.empty()) {
+      double mx = -1e30;
+      for (const auto& n : doc_.nodes) mx = std::max(mx, doc_.WorldOf(n.id).t.x);
+      base.x = mx + 1.5;  // beside what is already there (a robot is far larger than its origin)
+    }
+    for (const auto& a : rb.assets) doc_.assets.emplace(a->id, std::const_pointer_cast<const MeshAsset>(a));
+    auto clip = [](std::string n) { if (n.empty()) n = "Link"; if (n.size() > 120) n.resize(120); return n; };
+    std::vector<std::string> ids;
+    Json madeIds = Json::MakeArray();
+    auto add = [&](Node n) {
+      Edit e;
+      e.id = n.id;
+      e.after = n;
+      e.indexAfter = (int)doc_.nodes.size();
+      c.edits.push_back(std::move(e));
+      c.changed.push_back(n.id);
+      madeIds.Push(n.id);
+      doc_.nodes.push_back(std::move(n));
+    };
+    Node root;
+    root.kind = Kind::Frame;
+    root.id = NewUuid();
+    root.name = doc_.UniqueName(clip(rb.name));
+    root.translation = base;
+    root.scale = {0.4, 0.4, 0.4};
+    const std::string rootId = root.id;
+    add(std::move(root));
+    for (const auto& un : rb.nodes) {
+      Node n;
+      n.kind = un.kind;
+      n.id = NewUuid();
+      n.name = doc_.UniqueName(clip(un.name));
+      n.parent = un.parent < 0 ? rootId : ids[(size_t)un.parent];
+      n.translation = un.translation;
+      n.rotation = un.rotation;
+      n.scale = un.scale;
+      n.color = un.color;
+      n.joint = un.joint;
+      if (un.kind == Kind::Mesh) n.asset = rb.assets[(size_t)un.asset]->id;
+      ids.push_back(n.id);
+      add(std::move(n));
+    }
+    std::string verr;
+    if (!doc_.Validate(&verr)) return err("VALIDATION_ERROR", verr);
+    for (const auto& d : rb.diags) c.diags.push_back({d.severity, d.code + ": " + d.message, d.entity});
+    c.label = "Import robot " + rb.name;
+    c.result = Json::MakeObject().Set("rootId", rootId).Set("ids", std::move(madeIds)).Set("report", std::move(report));
+    c.mutated = true;
+    selection_ = {rootId};
+    return true;
+  }
+  if (t == "robot.joint.set") {
+    Node* n = nullptr;
+    if (!needNode(p["id"].AsString(), &n)) return false;
+    if (n->joint.empty()) return err("VALIDATION_ERROR", "this node is not a robot link with a joint");
+    if (!p["value"].IsNumber() || !std::isfinite(p["value"].AsNumber())) return err("VALIDATION_ERROR", "value (a finite number: radians or metres) is required");
+    std::string perr;
+    Json jj = Json::Parse(n->joint, &perr);
+    const std::string type = jj["type"].AsString();
+    if (type != "revolute" && type != "continuous" && type != "prismatic") return err("UNSUPPORTED", "a " + (type.empty() ? std::string("fixed") : type) + " joint does not move");
+    const double v = p["value"].AsNumber();
+    if (jj["limited"].AsBool() && (v < jj["lower"].AsNumber() - 1e-9 || v > jj["upper"].AsNumber() + 1e-9))
+      return err("VALIDATION_ERROR", "value is outside the joint limits", Json::MakeObject().Set("lower", jj["lower"].AsNumber()).Set("upper", jj["upper"].AsNumber()));
+    const Node old = *n;
+    const int idx = doc_.IndexOf(old.id);
+    Vec3 axis{jj["axis"].AsArray()[0].AsNumber(), jj["axis"].AsArray()[1].AsNumber(), jj["axis"].AsArray()[2].AsNumber()};
+    const auto& ot = jj["origin"]["t"].AsArray();
+    const auto& oq = jj["origin"]["q"].AsArray();
+    Transform origin{{ot[0].AsNumber(), ot[1].AsNumber(), ot[2].AsNumber()}, {oq[0].AsNumber(), oq[1].AsNumber(), oq[2].AsNumber(), oq[3].AsNumber()}};
+    Transform motion{{0, 0, 0}, {0, 0, 0, 1}};
+    if (type == "prismatic") motion.t = {axis.x * v, axis.y * v, axis.z * v};
+    else { const double s = std::sin(v / 2); motion.q = {axis.x * s, axis.y * s, axis.z * s, std::cos(v / 2)}; }
+    const Transform local = Compose(origin, motion);  // T_parent_child(q) = T_parent_joint_origin * T_joint_motion(q)
+    n->translation = local.t;
+    n->rotation = Normalized(local.q);
+    jj.Set("q", v);
+    n->joint = jj.Dump();
+    c.label = "Move joint " + jj["name"].AsString();
+    Node neu = *n;
+    recordUpdate(old, neu, idx);
     return true;
   }
   return err("UNSUPPORTED", "unknown command type '" + t + "'");

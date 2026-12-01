@@ -7,12 +7,15 @@ import AnishapeViewport from './native/AnishapeViewportNativeComponent';
 import {
   AdapterInfo, DocNode, DocState, DocumentEvent, RecoveryItem, ViewportEvent, ViewportTelemetry, autosaveNow, command, docCommand, docState, getAdapters,
   getTelemetry, launchArgs, nativeAvailable, onDocumentEvent, onViewportEvent, projectNew, projectOpen, projectSave, quitApp, recoveryDiscard, recoveryList,
-  recoveryRestore, launchLegacy, importMesh, pickMeshFile, pickExportFile, cadAvailable, Feature, tempDir, testMinimizeRestore, viewportProbe, windowGeometry, writeReport,
+  recoveryRestore, launchLegacy, importMesh, importRobot, UpdateInfo, settingsGet, settingsSet, updateCheck, updateDownload, updateInstall, ImportReport, pickMeshFile, pickExportFile, cadAvailable, Feature, tempDir, testMinimizeRestore, viewportProbe, windowGeometry, writeReport,
 } from './native/engine';
 import {C} from './theme';
 import Workbench, {defaultLayouts} from './ui/workbench';
 import {focusViewport} from './ui/kit';
-import {Ctx, Job, LogEntry, SNAPS, WsId} from './ui/types';
+import {Ctx, Job, LogEntry, SNAPS, UpdateState, WsId} from './ui/types';
+
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const APP_VERSION: string = require('../package.json').version;
 
 const ID = 'main';
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
@@ -42,6 +45,12 @@ export default function ViewportLab() {
   const [layouts, setLayouts] = useState(defaultLayouts);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [jobs, setJobs] = useState<Job[]>([]);
+  const [report, setReport] = useState<ImportReport | null>(null);
+  const [upd, setUpd] = useState<UpdateState>({state: 'idle'});
+  const [pressN, setPressN] = useState(0);
+  const [autoUpdate, setAutoUpdateState] = useState(true);
+  const [contextEvent, setContextEvent] = useState<Ctx['contextEvent']>(null);
+  const ctxSeq = useRef(0);
   const jobSeq = useRef(0);
   const docRef = useRef<DocState | null>(null);
   const [recovery, setRecovery] = useState<RecoveryItem[]>([]);
@@ -89,6 +98,8 @@ export default function ViewportLab() {
     const offD = onDocumentEvent((e: DocumentEvent) => {
       if (e.type === 'document.changed' || e.type === 'selection.changed') { refresh(); }
       else if (e.type === 'deleteBlocked') { setConfirm({kind: 'delete', id: e.id, dependents: e.dependents}); }
+      else if (e.type === 'viewportPress') { setPressN(n => n + 1); }
+      else if (e.type === 'contextMenu') { setContextEvent({n: ++ctxSeq.current, target: e.target, id: e.id, x: e.x, y: e.y}); }
       else if (e.type === 'commandRejected') { push(`rejected: ${e.code} - ${e.message}`); refresh(); }
       else if (e.type === 'shortcut') {
         if (e.name === 'save' || e.name === 'saveAs') { save(e.name === 'saveAs'); }
@@ -98,11 +109,34 @@ export default function ViewportLab() {
       }
     });
     const i = setInterval(() => getTelemetry(ID).then(setT), 500);
-    launchArgs().then(a => { if (a.includes('--selftest')) { runSelfTest(); } else if (a.includes('--inputtest')) { runInputTestHost(a.includes('--resume')); } });
+    launchArgs().then(a => {
+      if (a.includes('--selftest')) { runSelfTest(); } else if (a.includes('--inputtest')) { runInputTestHost(a.includes('--resume')); }
+      else {  // normal start: quiet update check a few seconds after launch (never in the test modes, never blocks the UI)
+        settingsGet().then(s => { setAutoUpdateState(s.autoUpdateCheck !== false); if (s.autoUpdateCheck !== false) { setTimeout(() => checkUpdate(false), 6000); } });
+      }
+    });
     return () => { offV(); offD(); clearInterval(i); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const checkUpdate = async (manual: boolean) => {
+    setUpd({state: 'checking'});
+    const r: UpdateInfo = await updateCheck(APP_VERSION).catch(e => ({ok: false, error: String(e?.message ?? e)}));
+    if (!r.ok) { setUpd({state: 'error', error: r.error}); if (manual) { push(`update check failed: ${r.error}`); } }
+    else if (r.available) { setUpd({state: 'available', info: r}); push(`update available: ${r.version}`); }
+    else { setUpd({state: 'uptodate'}); if (manual) { push(`Anishape ${APP_VERSION} is up to date`); } }
+  };
+  const installUpdate = async () => {
+    const info = upd.info;
+    if (!info) { return; }
+    setUpd({state: 'downloading', info});
+    const d: {ok: boolean; error?: string; path?: string} = await updateDownload(info).catch(e => ({ok: false, error: String(e?.message ?? e)}));
+    if (!d.ok || !d.path) { setUpd({state: 'error', info, error: d.error}); push(`update failed: ${d.error}`); return; }
+    push(`update ${info.version} downloaded and verified (SHA-256); starting the installer`);
+    setUpd({state: 'installing', info});
+    const r = await updateInstall(d.path);
+    if (!r.ok) { setUpd({state: 'error', info, error: r.error}); push(`update failed: ${r.error}`); }
+  };
   const cmd = async (type: string, payload: object = {}) => {
     const r = await docCommand(type, payload);
     if (!r.ok) { push(`${type}: ${r.error?.code} - ${r.error?.message}`); }
@@ -125,6 +159,23 @@ export default function ViewportLab() {
     const job = startJob(`Import ${name}`);
     let jobOk = false, jobDetail = '';
     try {
+      if (/\.urdf$/i.test(path)) {  // robot: parse, validate, resolve, decode off the UI thread; one undoable command; a failed import creates nothing
+        const rr = await importRobot(path, {placement: 'beside'});
+        const rep: ImportReport | undefined = rr.ok ? rr.result.report : rr.error?.details?.report;
+        if (rep) { setReport(rep); }
+        if (rr.ok && rep) {
+          const c = rep.counts;
+          push(`imported robot ${rep.robot}: ${c.links} links, ${c.joints} joints, ${c.decodedMeshes} meshes decoded${c.missingMeshes ? `, ${c.missingMeshes} missing` : ''} (${rep.status})`);
+          if (rep.status !== 'ready') { push(`warning: ${rep.status} import, see Diagnostics`); setLayouts(ls => ({...ls, [ws]: {...ls[ws], bottom: {...ls[ws].bottom, open: true, tab: 'diagnostics'}}})); }
+          command(ID, {type: 'viewport.frame', selected: false});  // the whole scene: the selected root is only a small frame
+          jobOk = true; jobDetail = `${rep.status}, ${c.links} links`;
+        } else {
+          push(`import failed: ${rr.error?.message}`);
+          setLayouts(ls => ({...ls, [ws]: {...ls[ws], bottom: {...ls[ws].bottom, open: true, tab: 'diagnostics'}}}));
+          jobDetail = rr.error?.message ?? '';
+        }
+        return;
+      }
       const r = await importMesh(path, {placement: 'beside'});  // never lands inside what is already in the scene
       if (r.ok) {
         const w = (r.diagnostics as {message: string}[]).length;
@@ -411,8 +462,14 @@ export default function ViewportLab() {
   };
   focusViewport.fn = () => { command(ID, {type: 'viewport.focus'}); };
   const ctx: Ctx = {
-    ID, doc, sel, t, adapters, logs, jobs, busy, cad, gizmo, local, snap, recovery, confirm, rejected, ws, setWs, layouts, setLayouts, vpRef,
+    ID, doc, sel, t, adapters, logs, jobs, busy, pressN, update: upd, autoUpdate, report, contextEvent, cad, gizmo, local, snap, recovery, confirm, rejected, ws, setWs, layouts, setLayouts, vpRef,
     a: {
+      checkUpdate: () => { checkUpdate(true); }, installUpdate: () => { installUpdate(); }, dismissUpdate: () => setUpd(u => ({...u, dismissed: true})),
+      setAutoUpdate: on => { setAutoUpdateState(on); settingsSet({autoUpdateCheck: on}); },
+      about: () => push('Anishape 0.1.0-alpha (native workbench). Unsigned preview build; see the release notes for what is and is not implemented.'),
+      shortcuts: () => push('Shortcuts: Q/W/E/R tools, X world/local, F frame, Shift+F frame all, 1/3/7/0 views, Ctrl+D duplicate, Del delete, Ctrl+Z/Y undo/redo, Ctrl+N/O/S/I file, right-click context menu.'),
+      importUrdf: doImport, setJoint: (id, value) => { docCommand('robot.joint.set', {id, value}).then(r => { if (!r.ok) { push(`joint: ${r.error?.message}`); } }); },
+      jointBegin: () => { docCommand('history.begin', {label: 'Move joint'}); }, jointEnd: () => { docCommand('history.commit', {}); },
       newProject: () => withDiscardCheck('new', doNew), openProject: () => withDiscardCheck('open', doOpen), save, importDialog: doImport, exportAs, addPrim, addPart,
       duplicate: () => { if (sel) { cmd('scene.node.duplicate', {id: sel.id}); } }, remove: deleteSel, deselect: () => { cmd('scene.select', {ids: []}); },
       undo: () => { cmd('history.undo'); }, redo: () => { cmd('history.redo'); }, select: id => { cmd('scene.select', {ids: [id]}); },

@@ -19,6 +19,9 @@ std::string RecoveryList();
 std::string RecoveryRestore(const std::string& file);
 std::string RecoveryDiscard(const std::string& file);
 std::string CurrentProjectPath();
+/// Small per-user settings file (JSON object text) next to the recovery folder; tests redirect it with ANISHAPE_RECOVERY_DIR.
+std::string SettingsGet();
+std::string SettingsSet(const std::string& json);  // validates that it is a JSON object, writes atomically; {"ok":true} or {"ok":false,"error"}
 void StartAutosave();  // 20 s interval while the document is dirty; never touches the user's file
 
 }  // namespace anishape::bridge

@@ -63,3 +63,41 @@ New harness checks: a plain click shows the move gizmo; switching through all ei
 - Not built: persisted layout, navigation cube, wireframe, motion/animation, logo art for launch, a Segoe Fluent Icons fallback for Windows 10 (the icon font is a Windows 11 font).
 - Performance: no before/after benchmark was run. Spot readings during the tests: CPU frame 1.6 to 1.8 ms, private bytes 214 to 273 MB, VRAM 34 to 45 MB on the 3-object scene.
 - Release: nothing was committed, tagged or published.
+
+
+---
+
+# Alpha.3 preview 1 (V3 contract), 2026-12-01
+
+Contract: `Anishape-Workbench-V3-Claude.md`. Audit: [`workbench-v3-audit.md`](workbench-v3-audit.md). Release notes: [`releases/v0.1.0-alpha.3.md`](releases/v0.1.0-alpha.3.md).
+
+**Owner feedback taken:** the concept images were mood and feature direction, not a layout to copy. The shell was redone as a conventional desktop application (menu bar, flat viewport, text-tab docks, compact controls, the V3 "Precision Studio" palette) instead of reproducing the concept board.
+
+## Delivered
+
+| Item | Evidence |
+|---|---|
+| URDF import: parser, graph validation, resolver (relative, `package://`, `file://`, drive/UNC with permission), mesh decode, one undo step, report | `native/tests/urdf_tests.cpp`: contract fixture FK numbers, failure modes, resolver cases, owner's real robots (AMR, CNC, printer x2, Yaskawa x3 + pedestal all `ready`, up to 1.6 M triangles) |
+| Joint preview (`robot.joint.set`, limits, one undo step) | unit tests + real-input harness (type an angle, link moves, Undo) |
+| Real-asset finding | `YaskawaGP12.urdf` and `pedestal.urdf` are xacro-**expanded** files that keep `xmlns:xacro`; a first version of the Xacro check refused them. Fixed (detection by use, comments ignored) and covered by tests. |
+| Menu bar, command registry, nested context menus (object / background), welcome surface | real-input harness: right-click selects the target, no camera pan, Duplicate acts on it, background menu clears selection, outside click dismisses |
+| Installer (`scripts/build-installer.ps1`, IExpress, per-user, silent `/Q`) | silent install into a test folder, installed exe identical to the build, Start Menu + Apps & features entries, in-app self-test 41/41 **on the installed copy**, silent uninstall leaves nothing |
+| Updater (`native/bridge/Updater.cpp`, `native/core/Update.h`): GitHub releases feed, version ordering, SHA-256 verification | 11 unit checks (ordering, draft/prerelease filtering, only installable+checksummed releases, only https GitHub hosts, strict hash file); real request to the feed via `update_net check` |
+
+## Test results (development machine)
+
+| Suite | Result |
+|---|---|
+| `tools/test-native.ps1` | 6 of 6 suites pass |
+| In-app self-test, installed copy | 41 of 41 |
+| `tools/test-input.ps1` (real input) | 71 of 71 on the final run (earlier runs on the new shell failed 2 to 7 steps while three test-side problems and two app bugs were found and fixed, below) |
+
+Found by running the app: `accessibilityValue` with non-integer numbers makes React Native Windows throw while drawing the slider, which blanked the whole window; fixed, and every dock panel now sits in an error boundary that shows the error instead of blanking the window. A click on the native viewport did not dismiss an open menu (clicks on the composition surface bypass RN's dismiss layer); the native side now reports the press.
+
+## Not done (V3 blockers, in contract order)
+
+- **V3-2 native multi-window spike was not started.** No second top-level window, no second viewport, no docking drag/tab/split/float, no multi-monitor layouts, no saved layouts. These are P0 in the contract: **Alpha.3 is therefore not complete.**
+- Feature history with rollback, sketch constraints, mesh editing, assembly mates, authoring links/joints, collision/inertia, URDF export, physics, scripting.
+- Menu keyboard navigation, recent projects, clipboard, multi-selection.
+- Not verified: DPI other than 125 %, high contrast, reduced motion, other GPUs, a clean machine, the interactive installer wizard beyond rendering the form, performance benchmarks.
+- The original "URDF import fails" report could not be tied to a cause (no failing file was supplied).

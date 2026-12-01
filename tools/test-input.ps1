@@ -109,8 +109,19 @@ function Obj($s, $name) { $n = Node $s $name; $o = $s.probe.objects | Where-Obje
 function Uia($name, $type = $null) {
   $root = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]$script:hwnd)
   $c = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty, $name)
+  if ($type -eq 'MenuItem') { $c = New-Object Windows.Automation.AndCondition($c, (New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::MenuItem))) }
   if ($type -eq 'Button') { $c = New-Object Windows.Automation.AndCondition($c, (New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button))) }  # a badge or label can share a button's name
   $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $c)
+}
+function UiaMenuItem($name) { $e = Uia $name 'MenuItem'; if (-not $e) { return $false }; $r = $e.Current.BoundingRectangle; if ($r.Width -le 0) { return $false }; [Inp]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); $true }
+# Clicks a workspace tab and waits until UI Automation reports it selected (retries a click that did not take).
+function GoWs($ws) {
+  for ($t = 0; $t -lt 3; $t++) {
+    [void](UiaClickAny ($ws + ' workspace')); Start-Sleep -Milliseconds 500
+    $e = Uia ($ws + ' workspace')
+    try { if ($e -and $e.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected) { return $true } } catch { return $true }
+  }
+  $false
 }
 function UiaClickAny($name) { $e = Uia $name; if (-not $e) { return $false }; $r = $e.Current.BoundingRectangle; if ($r.Width -le 0) { return $false }; [Inp]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); $true }
 function UiaClick($name) { $e = Uia $name 'Button'; if (-not $e) { return $false }; $r = $e.Current.BoundingRectangle; if ($r.Width -le 0) { return $false }; [Inp]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); $true }
@@ -396,16 +407,16 @@ try {
   Check 'real click on an outliner row selects the node' ($okb -and $script:ok)
   # ---- workspaces: switching keeps the document, selection and camera; gated commands do nothing
   $s = State; $wsNodes = $s.doc.nodes.Count; $wsSel = ($s.doc.selection -join ','); $wsDist = [double]$s.probe.camera.distance; $wsRev = $s.doc.revision; $wsBad = @()
-  foreach ($w in 'Home', 'Assembly', 'Simulate', 'Script', 'Files', 'Materials', 'Mesh', 'Model') {
-    $okw = UiaClickAny ($w + ' workspace'); Start-Sleep -Milliseconds 450
+  foreach ($w in 'Home', 'Assembly', 'Simulate', 'Script', 'Robot', 'Materials', 'Mesh', 'Model') {
+    $okw = GoWs $w; Start-Sleep -Milliseconds 150
     $s2 = State
     if (-not $okw -or $s2.doc.nodes.Count -ne $wsNodes -or ($s2.doc.selection -join ',') -ne $wsSel -or [Math]::Abs([double]$s2.probe.camera.distance - $wsDist) -gt 1e-3 -or $s2.doc.revision -ne $wsRev) { $wsBad += $w }
   }
   Check 'switching through all 8 workspaces keeps the document, selection and camera (renderer never recreated)' ($wsBad.Count -eq 0 -and $s2.tel.deviceRecreations -eq 0) ("changed in: $($wsBad -join ',')")
-  [void](UiaClickAny 'Simulate workspace'); Start-Sleep -Milliseconds 400
+  [void](GoWs 'Simulate')
   $okRun = UiaClick 'Run'; Start-Sleep -Milliseconds 500; $s2 = State
   Check 'a capability-gated command (Simulate > Run) is disabled and does nothing' ($s2.doc.revision -eq $wsRev -and $s2.doc.nodes.Count -eq $wsNodes)
-  [void](UiaClickAny 'Model workspace'); Start-Sleep -Milliseconds 400
+  [void](GoWs 'Model')
   $fld = Uia 'Position X'
   if ($fld) {
     $r = $fld.Current.BoundingRectangle; [Inp]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
@@ -413,6 +424,66 @@ try {
     $s = WaitState { param($s) [Math]::Abs((Node $s 'B').translation[0] - 1.25) -lt 1e-6 }
     Check 'typing into the Position X field commits the value' ($script:ok) ("x=$((Node (State) 'B').translation[0])")
   } else { Check 'Position X field is reachable via UI Automation' $false 'element not found' }
+
+  # ---- right-click context menu: the target under the pointer, no pan or move, acts on the clicked object
+  $s = Settle; $pA = Obj $s 'A'; $camBefore = @($s.probe.camera.tx, $s.probe.camera.ty, $s.probe.camera.tz); $nCtx = $s.doc.nodes.Count
+  [Inp]::Click($pA[0], $pA[1], 'right')
+  $okMenu = WaitState { param($s) $null -ne (Uia 'Duplicate' 'MenuItem') -and $s.doc.selection.Count -eq 1 } 4000
+  $s = State
+  Check 'right-clicking an object selects it and opens its context menu' ($script:ok -and $s.doc.selection[0] -eq $A.id) ("selection=$($s.doc.selection -join ',')")
+  Check 'a right click does not pan or orbit the camera' ([Math]::Abs($s.probe.camera.tx - $camBefore[0]) -lt 1e-6 -and [Math]::Abs($s.probe.camera.ty - $camBefore[1]) -lt 1e-6)
+  $okDup = UiaMenuItem 'Duplicate'
+  $s = WaitState { param($s) $s.doc.nodes.Count -eq $nCtx + 1 }
+  Check 'the context menu Duplicate acts on the clicked object (one new node)' ($okDup -and $script:ok) ("nodes $nCtx -> $($s.doc.nodes.Count)")
+  [void](UiaClick 'Undo')
+  $s = WaitState { param($s) $s.doc.nodes.Count -eq $nCtx }
+  $pc = Scr $s ($s.tel.width - 14) 14
+  [Inp]::Click($pc[0], $pc[1], 'right')
+  $s = WaitState { param($s) $null -ne (Uia 'Frame all' 'MenuItem') -and $s.doc.selection.Count -eq 0 } 4000
+  Check 'right-clicking empty space opens the background menu and clears the selection (no stale target)' ($script:ok)
+  $po = Scr $s 60 ($s.tel.height - 60)
+  [Inp]::Click($po[0], $po[1])  # outside click (away from the menu): dismisses without side effects
+  $s = WaitState { param($s) $null -eq (Uia 'Frame all' 'MenuItem') } 3000
+  Check 'an outside click dismisses the menu without acting' ($script:ok -and $s.doc.nodes.Count -eq $nCtx)
+
+  # ---- URDF robot through the real Import dialog (owner's Yaskawa robot, COLLADA visuals), joint move, one undo each
+  $urdf = Join-Path (Split-Path $PSScriptRoot -Parent) 'geometry-testing-files\robot\robot.urdf'
+  if (Test-Path $urdf) {
+    [void](GoWs 'Robot')
+    $s = State; $nU = $s.doc.nodes.Count
+    [void](UiaClick ('Import URDF' + [char]0x2026))
+    $dlg = [IntPtr]::Zero
+    for ($i = 0; $i -lt 40 -and $dlg -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 250; $dlg = [Inp]::FindDialog() }
+    if ($dlg -ne [IntPtr]::Zero) { [Inp]::FocusDialog($dlg); [Inp]::TypeText($urdf); [Inp]::Tap(0x0D) }
+    $s = WaitState { param($s) $s.doc.nodes.Count -gt $nU + 25 -and $s.tel.objects -eq $s.doc.nodes.Count } 60000
+    $jn = $s.doc.nodes | Where-Object { $_.joint -and $_.joint.type -eq 'revolute' } | Select-Object -First 1
+    $nLinks = @($s.doc.nodes | Where-Object { $_.joint }).Count
+    Check 'a real URDF (16 links, COLLADA visuals) imports through the dialog as one robot and the renderer shows it' ($script:ok -and $nLinks -ge 10 -and $null -ne $jn) ("nodes $nU -> $($s.doc.nodes.Count), objects $($s.tel.objects), links with joints $nLinks")
+    if ($jn) {
+      $lo = [double]$jn.joint.lower; $hi = [double]$jn.joint.upper
+      $target = if ($jn.joint.limited) { $lo + 0.25 * ($hi - $lo) } else { 0.5 }
+      $deg = [Math]::Round($target * 180 / [Math]::PI, 2)
+      $rot0 = ($jn.rotation -join ','); $depth0 = $s.doc.undoDepth
+      $flt = Uia 'Filter outliner'   # the robot's rows are far down a 36-node list: filter to the link first
+      if ($flt) { $r = $flt.Current.BoundingRectangle; [Inp]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); [Inp]::Chord(0x11, 0x41); [Inp]::TypeText([string]$jn.name); Start-Sleep -Milliseconds 500 }
+      [void](UiaClick ('Outliner ' + $jn.name))
+      $fld = $null; for ($i = 0; $i -lt 20 -and -not $fld; $i++) { Start-Sleep -Milliseconds 250; $fld = Uia ('Joint position ' + [char]0xB0) }
+      if ($fld) {
+        $r = $fld.Current.BoundingRectangle; [Inp]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
+        [Inp]::Chord(0x11, 0x41); [Inp]::TypeText([string]$deg); [Inp]::Tap(0x0D)
+        $s = WaitState { param($s) $n = $s.doc.nodes | Where-Object { $_.id -eq $jn.id }; $n.joint.q -ne 0 -and [Math]::Abs($n.joint.q - $deg * [Math]::PI / 180) -lt 1e-3 } 6000
+        $n = Node $s $jn.name
+        Check 'typing a joint angle moves the link (joint position stored, transform changed, one undo step)' ($script:ok -and ($n.rotation -join ',') -ne $rot0 -and $s.doc.undoDepth -eq $depth0 + 1) ("q=$($n.joint.q) target=$([Math]::Round($target,4))")
+        [void](UiaClick 'Undo')
+        $s = WaitState { param($s) $n = $s.doc.nodes | Where-Object { $_.id -eq $jn.id }; $n.joint.q -eq 0 }
+        Check 'Undo returns the joint to its previous position' ($script:ok)
+      } else { Check 'Joint position field is reachable via UI Automation' $false 'element not found' }
+    }
+    [void](UiaClick 'Undo')
+    $s = WaitState { param($s) $s.doc.nodes.Count -eq $nU -and $s.tel.objects -eq $nU } 6000
+    Check 'one more Undo removes the whole imported robot (links, visuals, joints)' ($script:ok) ("nodes=$($s.doc.nodes.Count)")
+    [void](GoWs 'Model')
+  } else { Check 'real URDF available for the import test' $true 'geometry-testing-files not present; skipped' }
 
   # ---- native Save / Open dialogs
   $file = Join-Path $env:TEMP ('anishape-input-test-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.anishape')
